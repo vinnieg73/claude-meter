@@ -50,6 +50,10 @@ enum Fmt {
     private static let dateTime = formatter("MMMdjmm")
 
     private static let weekday = formatter("EEE")
+    private static let weekdayDate = formatter("EEEMMMd")
+
+    /// "Wed, Jan 6": a day with its weekday, for a date days or weeks out (the sign-in's end).
+    static func day(_ date: Date) -> String { weekdayDate.string(from: date) }
 
     /// The time of day with AM or PM ("10:49 AM"), for the title's run-out time (asked for 2026-11-04: a bare
     /// "10:49" doesn't say which). A 24-hour clock has no period and reads as before.

@@ -11,6 +11,8 @@ struct HistoryView: View {
     /// Told the page's height whenever it changes while it scrolls, so the window can be dragged as tall
     /// as the page has grown (`HistoryChrome.contentHeight`).
     var heightChanged: ((CGFloat) -> Void)? = nil
+    /// For `--render --fixture`: the sign-in notice's state, instead of the meter's own.
+    var signInFixture: SignInView? = nil
 
     /// Window edge, and the gap between modules: roomier than the dropdown's, for 560pt.
     private static let edge: CGFloat = 16
@@ -33,7 +35,19 @@ struct HistoryView: View {
 
     private var page: some View {
         let h = fixture ?? meter.history()
+        let signIn = signInFixture ?? meter.snapshot.signIn
+        let gap = fixture == nil ? meter.snapshot.cloudGap : nil
         return VStack(alignment: .leading, spacing: Self.gap) {
+            // The same notice as the dropdown's (1.4): what History shows is short of the cloud while signed out.
+            if signIn.visible {
+                Module {
+                    SignInNote(v: signIn, start: { meter.signInAgain() }, cancel: { meter.cancelSignIn() },
+                               terminal: { meter.signInInTerminal() })
+                }
+            }
+            if let gap, signIn.phase != .out {
+                Module { CloudGapLine(since: gap) }
+            }
             Module { WeekValueSection(h: h, plan: meter.plan) }
             // With no 5-hour limit there are no windows to chart; the week below is the page.
             if !h.noFiveHourLimit { Module { HistoryWindowsChart(h: h) } }

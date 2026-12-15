@@ -65,16 +65,7 @@ enum Probe {
         process.executableURL = claude
         process.arguments = arguments
         process.currentDirectoryURL = dir
-        var env = ProcessInfo.processInfo.environment
-        // Any of these would move the call off the subscription (the desktop app sets ANTHROPIC_BASE_URL):
-        // an API key or endpoint, or Bedrock, Vertex or Foundry and their settings.
-        for key in env.keys where key.hasPrefix("ANTHROPIC_") || key.hasPrefix("CLAUDE_CODE_USE_")
-            || key == "AWS_BEARER_TOKEN_BEDROCK" { env[key] = nil }
-        if let dir = ShellEnv.claudeConfigDir { env["CLAUDE_CONFIG_DIR"] = dir }
-        // Apps launched from Finder or at login get a bare PATH; an npm-installed claude is a
-        // node script and needs node on it.
-        env["PATH"] = (searchDirs() + [env["PATH"] ?? "/usr/bin:/bin:/usr/sbin:/sbin"]).joined(separator: ":")
-        process.environment = env
+        process.environment = environment()
         process.standardInput = FileHandle.nullDevice
 
         // Read as output arrives and stop at end of file, or shortly after claude exits if a
@@ -118,6 +109,20 @@ enum Probe {
         err.fileHandleForReading.readabilityHandler = nil
 
         return .ran(output: output.data, errors: errors.data, timedOut: timedOut)
+    }
+
+    /// What claude runs with: the app's own environment, on the subscription, with a PATH that finds it.
+    private static func environment() -> [String: String] {
+        var env = ProcessInfo.processInfo.environment
+        // Any of these would move the call off the subscription (the desktop app sets ANTHROPIC_BASE_URL):
+        // an API key or endpoint, or Bedrock, Vertex or Foundry and their settings.
+        for key in env.keys where key.hasPrefix("ANTHROPIC_") || key.hasPrefix("CLAUDE_CODE_USE_")
+            || key == "AWS_BEARER_TOKEN_BEDROCK" { env[key] = nil }
+        if let dir = ShellEnv.claudeConfigDir { env["CLAUDE_CONFIG_DIR"] = dir }
+        // Apps launched from Finder or at login get a bare PATH; an npm-installed claude is a
+        // node script and needs node on it.
+        env["PATH"] = (searchDirs() + [env["PATH"] ?? "/usr/bin:/bin:/usr/sbin:/sbin"]).joined(separator: ":")
+        return env
     }
 
     private static func runNow() -> Outcome {
@@ -470,5 +475,87 @@ enum Probe {
         if key.hasPrefix("seven_day_") { return "Weekly · " + name(String(key.dropFirst("seven_day_".count))) }
         if key.hasPrefix("five_hour_") { return "5-hour · " + name(String(key.dropFirst("five_hour_".count))) }
         return name(key)
+    }
+}
+
+// MARK: - Sign in again (1.4)
+
+extension Probe {
+    /// A running `claude auth login`, so it can be stopped: Cancel, the 5-minute limit, or quitting.
+    final class SignInJob: @unchecked Sendable {
+        private let lock = NSLock()
+        private var process: Process?
+        private var stopped = false
+
+        var cancelled: Bool {
+            lock.lock()
+            defer { lock.unlock() }
+            return stopped
+        }
+
+        fileprivate func adopt(_ p: Process) {
+            lock.lock()
+            process = p
+            lock.unlock()
+        }
+
+        func cancel() {
+            lock.lock()
+            stopped = true
+            let p = process
+            lock.unlock()
+            guard let p, p.isRunning else { return }
+            // Its children too (the browser isn't one: `open` hands the page to it and exits).
+            let children = Probe.descendants(of: p.processIdentifier)
+            p.terminate()
+            children.forEach { kill($0, SIGTERM) }
+        }
+    }
+
+    /// Claude Code's own sign-in, run with no terminal: `claude auth login` opens the sign-in page in the
+    /// browser, listens on a local port for the browser to come back, saves the new sign-in itself and exits
+    /// 0. (Read from Claude Code 2.1.321: with no terminal on its input it can't take a pasted code, and
+    /// waits for the browser alone.) Blocks until it exits, so it is called off the main thread; the caller
+    /// keeps the time limit (`SignInRunner`). Its output carries the sign-in page's address, so it is thrown
+    /// away unread; only what it writes on failure is kept, one line, never an address.
+    static func signIn(_ job: SignInJob) -> SignInRunner.Result {
+        guard let claude = binary() else { return .notFound }
+        let dir = Paths.support.appendingPathComponent("probe")
+        try? FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
+        let process = Process()
+        process.executableURL = claude
+        process.arguments = ["auth", "login"]
+        process.currentDirectoryURL = dir
+        process.environment = environment()
+        process.standardInput = FileHandle.nullDevice
+        process.standardOutput = FileHandle.nullDevice
+        let errors = Buffer()
+        let err = Pipe()
+        process.standardError = err
+        err.fileHandleForReading.readabilityHandler = { handle in
+            let chunk = handle.availableData
+            if chunk.isEmpty { handle.readabilityHandler = nil } else { errors.append(chunk) }
+        }
+        defer { err.fileHandleForReading.readabilityHandler = nil }
+        job.adopt(process)
+        guard !job.cancelled else { return .failed("Cancelled.") }
+        do { try process.run() } catch { return .failed("Claude Code couldn't start.") }
+        if job.cancelled { job.cancel() } // cancelled while it was starting
+        process.waitUntilExit()
+        if process.terminationStatus == 0 { return .success }
+        return .failed(signInFailure(lastLine(of: errors.data), status: process.terminationStatus))
+    }
+
+    /// Claude Code's last word on a failed sign-in ("Login failed: …"), as a sentence. Nothing that could be
+    /// an address or a secret is shown: no "http", and no long unbroken word (a code, a key, a token).
+    static func signInFailure(_ line: String?, status: Int32) -> String {
+        guard var line, !line.lowercased().contains("http"), !line.lowercased().contains("bearer"),
+              !line.split(whereSeparator: { $0 == " " || $0 == "\t" }).contains(where: { $0.count > 24 })
+        else { return "Claude Code stopped before the sign-in finished." }
+        if let r = line.range(of: "Login failed:") { line = String(line[r.upperBound...]) }
+        line = line.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !line.isEmpty else { return "Claude Code stopped before the sign-in finished." }
+        let text = String(line.prefix(110))
+        return "Claude Code said: " + text + (text.hasSuffix(".") ? "" : ".")
     }
 }

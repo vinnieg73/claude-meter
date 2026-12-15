@@ -24,7 +24,7 @@ enum Preview {
                     print("unknown History fixture \(name); one of: \(Fixtures.history.joined(separator: ", "))")
                     return false
                 }
-                content = AnyView(HistoryView(meter: meter, fixture: h, scrolls: false))
+                content = AnyView(HistoryView(meter: meter, fixture: h, scrolls: false, signInFixture: Fixtures.historySignIn(name) ?? SignInView()))
             } else {
                 guard let f = Fixtures.popover(name) else {
                     print("unknown fixture \(name); one of: \(Fixtures.popover.joined(separator: ", "))")

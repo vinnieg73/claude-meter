@@ -7,6 +7,8 @@ import SwiftUI
 struct HelpView: View {
     /// False for `--render`: drawn whole rather than in a scroll view, so all of it can be checked.
     var scrolls = true
+    /// The "Sign in again" button in the sign-in section: starts Claude Code's sign-in (nil in a render).
+    var signIn: (() -> Void)? = nil
 
     static let width: CGFloat = 560
     /// How tall the window first opens; it scrolls the rest and can be dragged taller.
@@ -40,6 +42,7 @@ struct HelpView: View {
             value
             notifications
             controls
+            signInSection
             sources
         }
         .padding(Self.edge)
@@ -101,7 +104,7 @@ struct HelpView: View {
             Para("Max and Ultra have a separate weekly limit just for Fable, Anthropic's most capable model: Fable can use up to half your week. This card is that limit: how much of it you've used, when it resets, and how fresh the reading is. It only climbs when you use Fable, on any device.")
             Bullets([
                 "The number and the bar are the Fable limit itself, straight from Anthropic. It is gray like the other cards and turns red at 90%.",
-                "\"This Mac + cloud: ~3% of the week ($39.40)\" is Fable's part of your overall limits: how much of the week (and of the 5-hour window, on a plan with one) went to Fable, and what that use would cost at pay-as-you-go prices. It counts this Mac's Claude Code records and your cloud sessions that run on Fable (project threads, claude.ai/code), from the sessions list. Each part of a cloud session's spend counts under the model the session was on when the meter read it. With Cloud sessions off it says \"This Mac:\" and counts this Mac alone.",
+                "\"This Mac + cloud: ~3% of the week ($39.40)\" is Fable's part of your overall limits: how much of the week (and of the 5-hour window, on a plan with one) went to Fable, and what that use would cost at pay-as-you-go prices. It counts this Mac's Claude Code records and your cloud sessions that run on Fable (project threads, claude.ai/code), from the sessions list. Each part of a cloud session's spend counts under the model the session was on when the meter read it. With Cloud sessions off it says \"This Mac:\" and counts this Mac alone. It says \"This Mac:\" too while the sessions list isn't answering and no cloud Fable use is in the week's number.",
                 "In Burning now, a session running on Fable has the pink Fable mascot.",
             ])
             Para("The reading comes from Claude Code's own usage report (the same numbers as typing /usage): every 5 minutes while Fable is in use on this Mac or no 5-hour window is open (that is how a window opened on another device is noticed), every 30 otherwise, and on Sync. With no 5-hour limit there is no window to find, so it is every 30 minutes unless Fable is in use here (the 15-minute usage read notices the week climbing). It costs nothing and never starts a 5-hour window. You get a notification at 80% and at 95% of the Fable limit, once each per week.",
@@ -172,6 +175,7 @@ struct HelpView: View {
             Bullets([
                 "$/hr: how fast it's using your limit, shown as what the same use would cost at Anthropic's pay-as-you-go prices. Dollar amounts in the meter are a way to compare, not a bill.",
                 "+2.5%: how much of your 5-hour limit it uses per hour.",
+                "\"Cloud session\" under a name: a project thread or claude.ai/code session whose cost rose in the last 15 minutes, from Anthropic's sessions list. The meter reads that list every 5 minutes, so a cloud row can take that long to show up, and it counts in the total and in \"working\" at the top. Cloud sessions never show in Going cold or as a runaway, and not at all with Cloud sessions off.",
             ])
             Callout(symbol: "exclamationmark.triangle.fill") {
                 Para("A ⚠ means a runaway: one session used 20% or more of your 5-hour limit in 30 minutes (5% or more of the week, with no 5-hour limit). You also get one notification. It's usually a loop or a big job running while you're away.")
@@ -208,6 +212,7 @@ struct HelpView: View {
                 "This week: each project's share of your weekly limit, and each cloud session (\"Cloud: …\", gray bar) by its title: claude.ai/code sessions and project threads, from the sessions list.",
                 "In This week, \"Other\" is use neither this Mac nor the sessions list accounts for: claude.ai chat, the phone, other computers.",
                 "The small chart shows what you used each day for the last 7 days, this Mac and cloud sessions together.",
+                "\"cloud not read\" on Today's top line, and a gray line at the top of the meter (\"Cloud sessions not read since …\"), mean Anthropic's sessions list hasn't answered for half an hour or more (offline, an error, signed out). The dollars since then are this Mac's only; they catch up at the next read.",
             ])
         }
     }
@@ -239,7 +244,7 @@ struct HelpView: View {
                 "The first time, macOS may ask once to let Claude Meter read Claude Code's sign-in from the keychain. It's only held in memory and only sent to Anthropic. Remote Control sessions run on this Mac aren't counted twice: their records here already are. Turn it off with Cloud sessions in the settings.",
                 "A \"~\" before the total means it includes Other, so part of it is an estimate. With no Other, there's no \"~\".",
                 "The columns are each day of the week so far, this Mac with the cloud stacked on top (Other can't be split by day). A reset in the afternoon makes the first and last days partial, so the reset's weekday shows twice. Today's label is bold.",
-                "Underneath, this Mac's part by model.",
+                "Underneath, the same dollars by model: this Mac's and the cloud sessions' (each part of a cloud session's spend under the model it was on when the meter read it; a part with no model named is left out of this line). With Cloud sessions off, this Mac's alone.",
             ])
         }
     }
@@ -251,7 +256,8 @@ struct HelpView: View {
                 "When a 5-hour window that went past 80% resets, so you know you're clear.",
                 "When your pace is 30 minutes from hitting the 5-hour limit. With no 5-hour limit, the same warning for the weekly limit, once a week.",
                 "When a session runs away (see Burning now).",
-                "When exact readings stop: an hour of using Claude Code without one, so everything shown is an estimate. Usually a Claude Code update or a sign-out; try Sync.",
+                "When exact readings stop: an hour of using Claude Code without one, so everything shown is an estimate. Usually a Claude Code update; try Sync. (A sign-out has its own notice instead.)",
+                "For Claude Code's sign-in: three days before the first day it can end, on that day, and once when it has ended. Click one to open the meter at Sign in again (see Claude Code's sign-in).",
             ])
             Para("\"Send test notification\" checks they get through. If macOS is blocking them, it opens the settings to fix it.",
                  secondary: true)
@@ -275,6 +281,7 @@ struct HelpView: View {
                 SettingRow(symbol: "bell.badge", name: "Send test notification", text: "sends one now.")
                 SettingRow(symbol: "command", name: "Shortcut ⌃⌥⌘U", text: "turns the shortcut on or off.")
                 SettingRow(symbol: "creditcard", name: "API credits…", text: "types in your Console credit balance (see API credits).")
+                SettingRow(symbol: "key", name: "Sign in again…", text: "runs Claude Code's sign-in in your browser (see Claude Code's sign-in).")
             }
         }
     }
@@ -284,13 +291,36 @@ struct HelpView: View {
             Bullets([
                 "Exact readings come from Anthropic, once a minute while a 5-hour window is open, so use on other devices shows up too. None while no window is open, since asking would start one. A window opened on another device is noticed within about 5 minutes. Each uses a tiny sliver of your limit.",
                 "In between, the meter estimates from Claude Code's own records on this Mac, and from what your cloud sessions cost (Anthropic's sessions list, read every 5 minutes).",
+                "This Mac's records include advisor calls: a second model (Opus, say) that a session consults in the middle of a turn. Each is priced at that model's own rates and counted with the session that made it.",
                 "The Fable limit comes from Claude Code's usage report, which costs nothing to read.",
                 "It can't see claude.ai chat, the phone app or your other computers. The next exact reading catches up, and until then the meter leans toward showing a bit too much rather than too little.",
                 "Cloud sessions are counted from what each session cost. A session already running when the meter first saw it is spread evenly over its life, so only its share since the week began counts toward this week. One the meter lost sight of for a while has what it added since spread evenly over that gap.",
             ])
             Callout(symbol: "exclamationmark.triangle.fill") {
-                Para("If the line at the bottom of the meter shows a ⚠ and \"Probe failed\", it can't get exact readings. Usually Claude Code is signed out: open Terminal, type claude, then /login. While it is, a card with no recent reading shows — and \"Signed out, so no reading\" rather than a guess.")
+                Para("If the line at the bottom of the meter shows a ⚠ and \"Probe failed\", it can't get exact readings, and the line says why (offline, Claude Code not found). A sign-out isn't said there: it has its own red notice at the top of the meter, with Sign in again (see Claude Code's sign-in). While signed out, a card with no recent reading shows — and \"Signed out, so no reading\" rather than a guess.")
             }
+        }
+    }
+
+    /// Claude Code's sign-in (1.4): that it ends, how the meter says so, and the button.
+    private var signInSection: some View {
+        HelpSection(symbol: "key", title: "Claude Code's sign-in") {
+            Para("Everything exact in the meter is read with Claude Code's sign-in on this Mac: the 5-hour and weekly %, the Fable limit, your cloud sessions and usage credits. Anthropic ends each sign-in about a month after it is made, however much you use it. That is Anthropic's rule: the meter doesn't get around it, and never reads out, stores or renews the sign-in itself. It only reads the date it ends.")
+            Bullets([
+                "Three days before the first day it can end, a line appears at the top of the meter (\"Sign-in ends between Sun, Jan 3 and Wed, Jan 6\") with a Sign in again button, and you get one notification. On that first day you get one more, and the line reads \"Sign-in can end any day now\".",
+                "Once it has ended the notice is red: \"Claude Code is signed out\", since when, and what isn't being read (the weekly %, the Fable limit, cloud sessions). You get one notification. Until you sign in, the dollars shown are this Mac's only.",
+                "Sign in again runs Claude Code's own sign-in for you: its page opens in your browser, you approve it there, and the meter reads everything again at once. Meanwhile the notice says \"Waiting for you to finish in the browser…\" with a Cancel, then \"Signed in, ends Jan 6\". It gives up after 5 minutes. If it doesn't finish, Open Terminal runs the same command there.",
+                "Sign in again… is also in the gear menu and the right-click menu at any time, and at the top of History while the notice is up. Signing in early just starts a fresh month.",
+            ])
+            HStack(alignment: .firstTextBaseline, spacing: 8) {
+                Button("Sign in again") { signIn?() }
+                    .controlSize(.small)
+                Text("or in Terminal:").font(.system(size: 11.5)).foregroundStyle(.secondary)
+                Text(SignInView.command)
+                    .font(.system(size: 11, design: .monospaced))
+                    .textSelection(.enabled)
+            }
+            Para("After you press it, open the meter to see how the sign-in is going.", secondary: true)
         }
     }
 }

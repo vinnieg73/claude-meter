@@ -111,6 +111,14 @@ enum Status {
         lines.append("statusline: " + (state.tapSeen.map { "last reading \(Fmt.when($0))" } ?? "no readings yet")
             + " (runs only in terminal Claude Code sessions)")
         if let error = state.probeError { lines.append("probe: failing (\(error))") }
+        // Claude Code's sign-in, as the running app last read it from the keychain record (dates only).
+        if let record = state.signIn {
+            let v = SignInView.make(record: record, probeSignedOut: state.probeError.map(Probe.isSignedOut) ?? false, now: Date())
+            let age = Int(max(0, Date().timeIntervalSince(record.checkedAt)) / 60)
+            lines.append("sign-in: \(v.statusLine), checked \(age)m ago")
+        } else {
+            lines.append("sign-in: not read yet (read by 1.4 and later, within seconds of launch)")
+        }
         lines += CloudSessions.statusLines(state: state)
         lines += PlanCredits.statusLines()
         lines += ConsoleCredits.statusLines()

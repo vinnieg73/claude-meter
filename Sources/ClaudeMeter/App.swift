@@ -14,6 +14,9 @@ enum Main {
                ClaudeMeter --unregister-login
                ClaudeMeter --replay             replay this Mac's history through the meter and check it
                ClaudeMeter --cloud-check        read the cloud sessions list once and print it (writes nothing)
+               ClaudeMeter --cloud-check --detail [--query "tags=x&k=v" …] [session_id …]
+                                                the same list row by row against cloud.json: tags, kinds, what is
+                                                missing or booked low; each --query reads one more listing of your own
                ClaudeMeter --credits-check [cost_report.json]
                                                 read the Console cost report once (or a saved one) and print it
                ClaudeMeter --extra-check        read the claude.ai usage credits once and print them (saves nothing)
@@ -29,7 +32,8 @@ enum Main {
             exit(2)
         }
         let known: Set = ["--render", "--dark", "--history", "--help-page", "--icons", "--fixture", "--status", "--unregister-login", "--replay",
-                          "--status-log", "--status-test", "--window-check", "--cloud-check", "--credits-check", "--extra-check"]
+                          "--status-log", "--status-test", "--window-check", "--cloud-check", "--credits-check", "--extra-check",
+                          "--detail", "--query"]
         if args.dropFirst().contains(where: { $0.hasPrefix("--") && !known.contains($0) }) { misused() }
         if let i = args.firstIndex(of: "--render") {
             guard i + 1 < args.count, !args[i + 1].hasPrefix("--") else { misused() }
@@ -49,7 +53,16 @@ enum Main {
         if args.contains("--status") { return Status.print() }
         if args.contains("--window-check") { exit(HistoryChrome.check()) }
         if args.contains("--replay") { exit(Replay.run()) }
-        if args.contains("--cloud-check") { exit(CloudSessions.check()) }
+        if args.contains("--cloud-check") {
+            guard args.contains("--detail") || args.contains("--query") else { exit(CloudSessions.check()) }
+            var queries: [String] = []
+            for (i, a) in args.enumerated() where a == "--query" {
+                guard i + 1 < args.count, !args[i + 1].hasPrefix("--") else { misused() }
+                queries.append(args[i + 1])
+            }
+            exit(CloudSessions.detail(queries: queries, ids: args.filter { $0.hasPrefix("session_") }))
+        }
+        if args.contains("--detail") || args.contains("--query") { misused() }
         if let i = args.firstIndex(of: "--credits-check") {
             exit(ConsoleCredits.check(sample: i + 1 < args.count && !args[i + 1].hasPrefix("--") ? args[i + 1] : nil))
         }
@@ -127,6 +140,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, NSPo
             }
             self.meter.hotkeyNotice = nil
         }.store(in: &subscriptions)
+        meter.showSignIn = { [weak self] in self?.showSignIn() }
         meter.start()
 
         // pkill and logout send SIGTERM, which skips applicationWillTerminate; route it there
@@ -226,6 +240,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, NSPo
         menu.addItem(menuItem("Send test notification", "bell.badge", #selector(testNotification)))
         menu.addItem(menuItem("Shortcut ⌃⌥⌘U", "command", #selector(toggleHotkey), on: meter.hotkeyOn))
         menu.addItem(menuItem("API credits…", "creditcard", #selector(showCredits)))
+        menu.addItem(menuItem("Sign in again…", "key", #selector(signInAgain)))
         menu.addItem(.separator())
         // No target: the quit action goes down the responder chain to the application.
         let quit = NSMenuItem(title: "Quit Claude Meter", action: #selector(NSApplication.terminate(_:)),
@@ -263,6 +278,18 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, NSPo
     @objc private func showHistory() { openHistory() }
     @objc private func showHelp() { openHelp() }
     @objc private func showCredits() { openCredits() }
+    /// Starts Claude Code's sign-in and opens the dropdown, where it says how that is going.
+    @objc private func signInAgain() {
+        meter.signInAgain()
+        showSignIn()
+    }
+
+    /// The dropdown on its Usage tab, where the sign-in notice and its button are: for the menu's "Sign in
+    /// again…" and a click on a sign-in notification.
+    private func showSignIn() {
+        UserDefaults.standard.set(DropdownTabs.usage, forKey: "dropdownTab")
+        if !popover.isShown { toggle() }
+    }
 
     private func openHistory() {
         popover.performClose(nil)
@@ -285,7 +312,9 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, NSPo
         popover.performClose(nil)
         if helpWindow == nil {
             helpWindow = HistoryChrome.makeWindow(title: "Claude Meter · Help", autosave: HistoryChrome.helpAutosave,
-                                                  preferredHeight: HelpView.height, delegate: self) { HelpView(scrolls: $0) }
+                                                  preferredHeight: HelpView.height, delegate: self) {
+                HelpView(scrolls: $0, signIn: { [weak self] in self?.meter.signInAgain() })
+            }
         }
         NSApp.unhide(nil)
         NSApp.activate()

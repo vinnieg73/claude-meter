@@ -54,8 +54,10 @@ struct PopoverView: View {
                 Module { NoCreditsNote(set: openCredits) }
             }
         } else if !s.loaded {
+            notes(s)
             Module { LoadingNote() }
         } else {
+            notes(s)
             if let w = s.fiveHour {
                 Module {
                     WindowCard(w: w)
@@ -84,6 +86,23 @@ struct PopoverView: View {
             }
             Module { UsageSection(s: s) }
         }
+        }
+    }
+}
+
+extension PopoverView {
+    /// On top of the Usage tab while there is something to say (1.4): Claude Code's sign-in ending soon or
+    /// ended, with the button that signs in again; or, signed in, that the cloud sessions list has stopped
+    /// answering, so the dollars below are this Mac's alone (a sign-out says that itself).
+    @ViewBuilder fileprivate func notes(_ s: Snapshot) -> some View {
+        if s.signIn.visible {
+            Module {
+                SignInNote(v: s.signIn, start: { meter.signInAgain() }, cancel: { meter.cancelSignIn() },
+                           terminal: { meter.signInInTerminal() })
+            }
+        }
+        if let since = s.cloudGap, s.signIn.phase != .out {
+            Module { CloudGapLine(since: since) }
         }
     }
 }

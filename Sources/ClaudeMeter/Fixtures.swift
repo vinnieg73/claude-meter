@@ -6,8 +6,9 @@ import Foundation
 @MainActor
 enum Fixtures {
     static let popover = ["calm", "warn", "critical", "idle", "signedout", "empty", "loading", "trouble", "week", "long", "nofable", "samename",
-                                 "ultra", "cloudtoday", "credits", "creditslow", "creditstyped", "creditsexpired", "creditsalert", "nocredits"]
-    static let history = ["fits", "thismac", "cloudonly", "uncalibrated", "ultra"]
+                                 "ultra", "cloudtoday", "credits", "creditslow", "creditstyped", "creditsexpired", "creditsalert", "nocredits",
+                                 "signinsoon", "signinanyday", "signinwaiting", "signinfailed", "signindone", "cloudburn", "cloudgap"]
+    static let history = ["fits", "thismac", "cloudonly", "uncalibrated", "ultra", "signedout"]
 
     /// `weekScope` is the Today / This week picker; `tab` the dropdown's tab; `notice` stands in for the
     /// meter's own.
@@ -48,8 +49,51 @@ enum Fixtures {
         case "creditsalert": usageTab(popover("creditslow"))
         // The Credits tab before a balance is typed in.
         case "nocredits": { var p = calm; p.tab = DropdownTabs.credits; return p }()
+        // 1.4, Claude Code's sign-in: ending soon and any day now (gray, with the button), a sign-in from the
+        // button under way, one that didn't finish, and one just made.
+        case "signinsoon": signIn(ultra, phase: .soon, ends: now.addingTimeInterval(5.4 * 86400))
+        case "signinanyday": signIn(ultra, phase: .anyDay, ends: now.addingTimeInterval(1.6 * 86400))
+        case "signinwaiting": signIn(signedout, run: .waiting(since: now.addingTimeInterval(-40)))
+        case "signinfailed": signIn(signedout, run: .failed(reason: "The browser didn't answer within 5 minutes.", at: now))
+        case "signindone": signIn(ultra, phase: .fine, ends: now.addingTimeInterval(27.4 * 86400), run: .done(at: now))
+        case "cloudburn": cloudburn
+        case "cloudgap": cloudgap
         default: nil
         }
+    }
+
+    /// The sign-in notice a History fixture is drawn with, if any.
+    static func historySignIn(_ name: String) -> SignInView? {
+        name == "signedout" ? signedout.snapshot.signIn : nil
+    }
+
+    private static func signIn(_ p: Popover, phase: SignInView.Phase? = nil, ends: Date? = nil, run: SignInRun = .idle) -> Popover {
+        var p = p
+        if let phase { p.snapshot.signIn.phase = phase }
+        p.snapshot.signIn.ends = ends
+        p.snapshot.signIn.run = run
+        return p
+    }
+
+    /// 1.4: two project threads spending in the cloud beside one session on this Mac. Each cloud row says
+    /// "Cloud session" under its name; the total and "3 working" count all three.
+    private static var cloudburn: Popover {
+        var p = cloudtoday
+        p.snapshot.burning = [
+            Burn(id: "cloud:1", name: "Fable sweep of Shift Hours", model: "Fable 5.2", perHour: 18.4, pctPerHour: 0.66, cloud: true),
+            Burn(id: "a", name: "Claude Meter", model: "Sonnet 5.5", perHour: 4.12, pctPerHour: 0.15),
+            Burn(id: "cloud:2", name: "Project coordinator (\"Workshop\")", model: "Opus 5.5", perHour: 2.3, pctPerHour: 0.08, cloud: true),
+        ]
+        return p
+    }
+
+    /// 1.4: signed in, but the sessions list hasn't answered for three hours (offline, an error). A gray line
+    /// says so on top, Today's total says "cloud not read", and the Fable line still has cloud dollars in it.
+    private static var cloudgap: Popover {
+        var p = cloudtoday
+        p.snapshot.cloudGap = now.addingTimeInterval(-3 * 3600)
+        p.snapshot.fable?.cloudGap = true
+        return p
     }
 
     static func history(_ name: String) -> History? {
@@ -59,6 +103,8 @@ enum Fixtures {
         case "cloudonly": cloudonly
         case "uncalibrated": uncalibrated
         case "ultra": ultraHistory
+        // 1.4: History while signed out, the red notice and its button on top (`historySignIn`).
+        case "signedout": ultraHistory
         default: nil
         }
     }
@@ -162,6 +208,7 @@ enum Fixtures {
                           cloud: cloudPerDay.map { _ in days.reduce(0) { $0 + $1.cloud } }, elsewhere: elsewhere)
         v.days = days
         v.models = models.map { Row(id: $0.0, cost: $0.1, tokens: 0) }
+        v.modelsCloud = cloudPerDay != nil
         return v
     }
 
@@ -356,7 +403,11 @@ enum Fixtures {
     /// and a day-old weekly estimate.
     private static var signedout: Popover {
         var s = base(.normal, title: "~0%", pct: 0)
-        s.probeStatus = "Probe failed: Claude Code is signed out; run claude /login · retry \(Fmt.when(Date().addingTimeInterval(4 * 60)))"
+        // 1.4: the red notice on top, with since when and the button (the footer's "Probe failed" line no longer
+        // repeats a sign-out); Today says the cloud isn't read.
+        s.signIn.phase = .out
+        s.signIn.since = now.addingTimeInterval(-4 * 3600)
+        s.cloudGap = now.addingTimeInterval(-4 * 3600)
         var f = WindowView(title: "5-hour window", pct: 0, exact: false, asOf: now.addingTimeInterval(-4 * 3600), idle: true)
         f.blind = true
         s.fiveHour = f
@@ -426,6 +477,8 @@ enum Fixtures {
             // Its name is shared with a cold row, so both are tagged: here the longest tag there is.
             Burn(id: "a", name: name, model: "Sonnet 5.5", perHour: 1240, pctPerHour: 140, tag: "started 9:41 PM"),
             Burn(id: "b", name: "Another session with a very long custom title", model: "Opus 5.5", perHour: 312, pctPerHour: 38),
+            // 1.4: a cloud session with a long title, "Cloud session" under it.
+            Burn(id: "cloud:x", name: "A project thread whose title keeps going and going", model: "Fable 5.2", perHour: 96.4, pctPerHour: 11.2, cloud: true),
             Burn(id: "c", name: "Pocket Saloon", model: "Haiku 4.5", perHour: 0.04, pctPerHour: 0.02),
             Burn(id: "f", name: "Claude Meter", model: "claude-experimental-9", perHour: 12.5, pctPerHour: 7.6),
             Burn(id: "i", name: "Shift Hours", model: "Fable 5.1", perHour: 2.1, pctPerHour: 1.3),
@@ -437,6 +490,10 @@ enum Fixtures {
             Cooling(id: "d", name: name, coldAt: now.addingTimeInterval(59 * 60), extra: 41.8, extraPct: 25, tag: "started 9:41 PM", model: "Sonnet 5.5"),
             Cooling(id: "e", name: "Short", coldAt: now.addingTimeInterval(60), extra: 0.01, extraPct: nil, model: "claude-experimental-9"),
         ]
+        // 1.4: the sign-in notice at its widest: a failed sign-in's two buttons beside its longest sentence.
+        p.snapshot.signIn.phase = .anyDay
+        p.snapshot.signIn.ends = now.addingTimeInterval(1.2 * 86400)
+        p.snapshot.signIn.run = .failed(reason: Probe.signInFailure("Login failed: " + String(repeating: "the sign-in server said no and kept talking ", count: 4), status: 1), at: now)
         // With cloud sessions (1.3): the widest Today total, a long cloud title, and the Fable line at its longest
         // ("Mac + cloud: …" beside a 5-hour part).
         p.snapshot.todayCost = 6_052

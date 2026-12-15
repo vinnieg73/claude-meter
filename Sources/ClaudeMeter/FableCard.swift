@@ -54,7 +54,9 @@ struct FableCard: View {
         if let pts = f.fiveHourPts, (f.fiveHourCost ?? 0) > 0 {
             parts.append("\(Self.points(pts)) of the 5-hour window")
         }
-        let who = !f.cloud ? "This Mac" : parts.isEmpty ? "This Mac + cloud" : "Mac + cloud"
+        // With the sessions list not answering and no cloud dollars in the week's number, it is this Mac's alone.
+        let counted = f.cloud && !(f.cloudGap && f.weekCloud <= 0)
+        let who = !counted ? "This Mac" : parts.isEmpty ? "This Mac + cloud" : "Mac + cloud"
         if let cost = f.weekCost {
             if cost > 0 {
                 if let pts = f.weekPts {

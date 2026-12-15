@@ -60,11 +60,12 @@ struct SessionsSection: View {
                     .accessibilityLabel("\(Fmt.dollars(total)) per hour"
                                         + (s.calibrated ? ", plus \(Fmt.rate(pct)) percent of the \(window) per hour" : ""))
             }
-            .help("Spend over the last 15 minutes. %/hr is of the \(window).")
+            .help("Spend over the last 15 minutes. %/hr is of the \(window)."
+                  + (s.burning.contains(where: \.cloud) ? " Cloud sessions are from Anthropic's sessions list, read every 5 minutes." : ""))
 
             VStack(spacing: 1) {
                 ForEach(Array(rows.enumerated()), id: \.element.id) { i, b in
-                    SessionRow(phase: Double(i) * Mascot.stagger, name: b.name, model: b.model, tag: b.tag,
+                    SessionRow(phase: Double(i) * Mascot.stagger, name: b.name, model: b.model, tag: b.tag, cloud: b.cloud,
                                figure: Fmt.dollars(b.perHour),
                                detail: b.pctPerHour.map { "+\(Fmt.rate($0))%" },
                                fraction: top > 0 ? b.perHour / top : 0,
@@ -158,6 +159,8 @@ private struct SessionRow: View {
     let model: String
     /// When the session started (else last ran), under the name, while another row shares its name.
     let tag: String?
+    /// A cloud session (a project thread, claude.ai/code), not one on this Mac: said under the name.
+    var cloud = false
     let figure: String
     let detail: String?
     /// 0...1 of the row's width.
@@ -187,7 +190,10 @@ private struct SessionRow: View {
             // rows apart, goes under it so a long one ("started Sun 9:32 PM") never squeezes the name.
             VStack(alignment: .leading, spacing: 0) {
                 Text(name).lineLimit(1).truncationMode(.tail)
-                if let tag {
+                if cloud {
+                    Text(Self.cloudWords)
+                        .font(Theme.meta).foregroundStyle(.secondary).lineLimit(1)
+                } else if let tag {
                     Text(tagTip(tag))
                         .font(Theme.meta).foregroundStyle(.secondary).lineLimit(1)
                 }
@@ -234,16 +240,19 @@ private struct SessionRow: View {
         .accessibilityLabel(label)
     }
 
+    static let cloudWords = "Cloud session"
+
     /// The whole name and the model, which the row leaves out, then any tag and warning.
     private var tip: String {
-        var lines = ["\(name) · \(model)"]
-        if let tag { lines.append(tagTip(tag)) }
+        var lines = [model.isEmpty ? name : "\(name) · \(model)"]
+        if cloud { lines.append("\(Self.cloudWords): its cost rose in the last 15 minutes (Anthropic's sessions list, read every 5 minutes).") }
+        else if let tag { lines.append(tagTip(tag)) }
         if let warning { lines.append(warning) }
         return lines.joined(separator: "\n")
     }
 
     private var label: String {
-        var parts = [name] + (tag.map { [tagTip($0)] } ?? []) + [model, "\(figure) per hour"]
+        var parts = [name] + (cloud ? [Self.cloudWords] : tag.map { [tagTip($0)] } ?? []) + (model.isEmpty ? [] : [model]) + ["\(figure) per hour"]
         if let detail { parts.append("\(detail) of the \(window) per hour") }
         if let warning { parts.append("warning: \(warning)") }
         return parts.joined(separator: ", ")

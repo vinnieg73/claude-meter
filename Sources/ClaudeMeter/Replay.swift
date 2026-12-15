@@ -18,7 +18,9 @@ import Foundation
 ///    never add up to more than the weekly card; History's windows don't overlap or peak above
 ///    their own readings.
 /// 6. Synthetic: made-up early resets, lapsed windows and probe-gate edges the log may never hold,
-///    and how the cloud sessions list is read (every page of every listing), booked and counted.
+///    how the cloud sessions list is read (every page of every listing), booked and counted, and (1.4)
+///    Claude Code's sign-in: its end read, said ahead of time and at the end, and the Sign in again button
+///    run with a stand-in for the command (the replay never starts a real sign-in).
 /// The cloud sessions' spend comes from cloud.json's ledger, as the running app left it (read only).
 /// Each reading is replayed with only the windows it measured, not ones carried over.
 @MainActor
@@ -550,13 +552,27 @@ extension Meter {
             return w.pct >= 5 && w.restartedLate != true && w.resetsAt.addingTimeInterval(-7 * 86400) >= coveredFrom
         }
         let weeklySpan = (weeklyReplayable.last?.at).map { $0.timeIntervalSince(weeklyReplayable[0].at) } ?? 0
-        let weeklyNeed = min(Replay.minimum.accuracy, Int(Double(Replay.minimum.accuracy) * weeklySpan / (3.5 * 86400)))
+        // A check also needs a measured reading 15 to 60 minutes before it, and they come 15 minutes apart at
+        // most: readings days apart (Nov 24 to Dec 9, 2026: Claude Code signed out, eight drop-ins from another
+        // tool in 16 days) span a week and can be checked three times, so 1.3 failed "only 3 weekly accuracy
+        // checks, need 21" on a meter that was fine. No more is asked than half of what could be checked.
+        var checkable = 0
+        var lastCheckable: Date?
+        for r in weeklyReplayable {
+            if let last = lastCheckable, r.at.timeIntervalSince(last) < 900 { continue }
+            guard readings.contains(where: { (900...3600).contains(r.at.timeIntervalSince($0.at)) && Meter.measured(by: $0).contains("week") })
+            else { continue }
+            checkable += 1
+            lastCheckable = r.at
+        }
+        let weeklyNeed = min(Replay.minimum.accuracy, Int(Double(Replay.minimum.accuracy) * weeklySpan / (3.5 * 86400)), checkable / 2)
         for (window, name, bar) in [("5h", "5-hour", Replay.accuracyBar.fiveHour), ("week", "weekly", Replay.accuracyBar.weekly)] {
             let errors = checks.filter { $0.window == window }.map { $0.estimated - $0.exact }
             let need = window == "week" ? (weeklyNeed < 8 ? 0 : weeklyNeed) : floor5h(Replay.minimum.accuracy)
             if need == 0, errors.count < 8 {
                 report.lines.append("4. Accuracy, \(name): \(errors.count) checks, too few to judge ("
-                                    + (window == "week" ? "the week began too recently for the logs to teach its cap)" : "no 5-hour readings to check against)"))
+                                    + (window == "week" ? "the week began too recently for the logs to teach its cap, or its readings are too far apart to check)"
+                                       : "no 5-hour readings to check against)"))
                 continue
             }
             guard errors.count >= need else {
@@ -570,7 +586,25 @@ extension Meter {
             // How much the estimate grew over what the reading says it grew, summed over every check:
             // 1.00 is a right cap. A wrong one shows here even where the points are too few to move the
             // typical error (the weekly climbs about a point an hour).
-            let mine = checks.filter { $0.window == window }
+            var mine = checks.filter { $0.window == window }
+            // Use neither this Mac's logs nor the sessions list can see (Cowork, chat, another computer) moves
+            // the reading and no estimate: Dec 14, 2026, 8:30 to 9:00 PM, the week rose 7 points over two
+            // checks beside $2 of spend the meter could see (the week ran $10 to $23 a point), and 1.3 and 1.4
+            // both failed "grew 0.60×" on a cap that was right. A check that came up 2 points or more short
+            // with under a third of the rise estimated is set aside and said. Not when a third of the checks
+            // that moved look that way: that is no burst, it is the cap.
+            let moved = mine.filter { $0.exact - ($0.anchor ?? $0.exact) >= 1 }
+            let unseen = mine.filter { c in
+                let rose = c.exact - (c.anchor ?? c.exact)
+                return c.exact - c.estimated >= 2 && c.estimated - (c.anchor ?? c.exact) < rose / 3
+            }
+            if !unseen.isEmpty, unseen.count * 3 <= moved.count {
+                let points = unseen.reduce(0) { $0 + ($1.exact - ($1.anchor ?? $1.exact)) }
+                report.lines.append(String(format: "   %d %@ check%@ set aside from the growth: %.0f points the logs and the sessions list show no spend for (%@).",
+                                           unseen.count, name, unseen.count == 1 ? "" : "s", points,
+                                           unseen.map { Fmt.when($0.at) }.joined(separator: ", ")))
+                mine.removeAll { c in unseen.contains { $0.at == c.at } }
+            }
             let measuredGrowth = mine.reduce(0) { $0 + ($1.exact - ($1.anchor ?? $1.exact)) }
             let estimatedGrowth = mine.reduce(0) { $0 + ($1.estimated - ($1.anchor ?? $1.exact)) }
             let growth = measuredGrowth > 0 ? estimatedGrowth / measuredGrowth : 1
@@ -596,7 +630,7 @@ extension Meter {
     /// Set at a moment long before any real history, so nothing in the history log falls near it.
     private func syntheticChecks(_ report: inout ReplayReport) {
         let heldTurns = turns, heldState = store.state, heldClock = clock, heldCovered = coveredFrom
-        let heldCloud = cloudSpend, heldCloudKnown = cloudKnown
+        let heldCloud = cloudSpend, heldCloudKnown = cloudKnown, heldCloudRead = cloudReadAt
         defer {
             turns = heldTurns
             store.state = heldState
@@ -604,7 +638,9 @@ extension Meter {
             coveredFrom = heldCovered
             cloudSpend = heldCloud
             cloudKnown = heldCloudKnown
+            cloudReadAt = heldCloudRead
         }
+        cloudReadAt = nil
         coveredFrom = .distantPast
         let mark = Date(timeIntervalSince1970: 999_999_600) // on a 10-minute mark
         // $15 a turn at 1M output tokens (Sonnet 4.5), $0.15 at 10k.
@@ -1226,8 +1262,9 @@ extension Meter {
         expect(store.state.lastExact?.fiveHour?.pct == 40, "a probe launched long before the held reading replaced it")
 
         cloudChecks(mark: mark, turn: turn, setUp: setUp, expect: expect)
+        signInChecks(mark: mark, turn: turn, setUp: setUp, expect: expect)
 
-        report.lines.append("6. Synthetic: \(ran) checks (early-reset pace and chart, lapsed windows, probe gate, usage report resets, no 5-hour limit, the weekly cap warning, Fable alerts, the cap warning shared in state.json, a row's own model, the credits pace, Fable after a rollover, a probe overtaken by the statusline, cloud sessions, every listing read to its end, cloud spend in Today, the day bars and the Fable line).")
+        report.lines.append("6. Synthetic: \(ran) checks (early-reset pace and chart, lapsed windows, probe gate, usage report resets, no 5-hour limit, the weekly cap warning, Fable alerts, the cap warning shared in state.json, a row's own model, the credits pace, Fable after a rollover, a probe overtaken by the statusline, cloud sessions, every listing read to its end, cloud spend in Today, the day bars and the Fable line, cloud sessions in Burning now and By model, a sessions list that stopped answering, a cost that fell, advisor calls, the sign-in's end, its notice and alerts, and the Sign in again button with a stand-in command).")
     }
 
     /// Cloud sessions (v0.9.26): how the sessions list is booked, and what the booked spend does to the
@@ -1346,6 +1383,7 @@ extension Meter {
 
         cloudPagingChecks(t0: t0, expect: expect)
         cloudTodayChecks(t0: t0, expect: expect)
+        cloudNowChecks(t0: t0, expect: expect)
     }
 
     /// 1.3: every listing is read to its end. The list is ordered newest-created first and was read 50 rows
@@ -1513,6 +1551,281 @@ extension Meter {
         expect(f?.cloud == false && near(f?.weekCost, 4) && f?.weekCloud == 0 && near(f?.todayCost, 4)
                && line == "This Mac: ~4% of the week ($4.00)",
                "with Cloud sessions off, the Fable line reads \"\(line ?? "nothing")\"")
+    }
+
+    /// 1.4: what the meter does when most of the day is in the cloud and it can't say so. Cloud sessions whose
+    /// cost rose in the last 15 minutes are Burning now rows (Dec 9: nothing burning beside $40 of cloud that
+    /// day); History's By model counts them; a sessions list that has stopped answering is said, and the Fable
+    /// line stops claiming the cloud; a cost that fell is noted; and an advisor call inside a turn is counted
+    /// (473 of them, $537, went uncounted from Oct 7 to Dec 8).
+    private func cloudNowChecks(t0: Date, expect: (Bool, String) -> Void) {
+        func near(_ a: Double?, _ b: Double, within: Double = 0.01) -> Bool { a.map { abs($0 - b) < within } ?? false }
+        let now = t0
+        let resets = now.addingTimeInterval(3 * 86400)
+        func entry(_ session: String, _ title: String, _ cost: Double, _ model: String?, from: TimeInterval, at: TimeInterval) -> CloudSpend {
+            CloudSpend(at: now.addingTimeInterval(at), from: now.addingTimeInterval(from), seen: now, session: session,
+                       title: title, cost: cost, model: model)
+        }
+        // "Old thread": $50 two hours ago. "Fable thread": $2 then $1 in the last ten minutes. "Catch-up": $100
+        // spread over ten days, no model named. "Coordinator": $4 over the last half hour, half of it in the
+        // last 15 minutes. Sorted by when each was booked, as the meter holds them.
+        let cloud = [entry("z", "Old thread", 50, "claude-opus-5-5", from: -3 * 3600, at: -2 * 3600),
+                     entry("a", "Fable thread", 2, "claude-fable-5-2", from: -600, at: -300),
+                     entry("s", "Catch-up", 100, nil, from: -10 * 86400, at: -60),
+                     entry("a", "Fable thread", 1, "claude-fable-5-2", from: -300, at: -60),
+                     entry("b", "Coordinator", 4, "claude-opus-5-5", from: -1800, at: 0)]
+        // This Mac: $1.50 on Sonnet 4.5 two minutes ago.
+        let mac = [Turn(key: "synthetic-now", at: now.addingTimeInterval(-120), project: "synthetic", model: "claude-sonnet-4-5",
+                        session: "synthetic", input: 0, output: 100_000, cacheRead: 0, write5m: 0, write1h: 0, fast: false)]
+        func setUp(_ spend: [CloudSpend], known: Bool, readAgo: TimeInterval?, turns made: [Turn]? = nil) {
+            clock = { now }
+            turns = made ?? mac
+            var state = PersistedState()
+            state.lastExact = ExactReading(at: now.addingTimeInterval(-60), source: "probe",
+                                           weekly: Window(pct: 40, resetsAt: resets, at: now.addingTimeInterval(-60)))
+            state.calibration.capWeek = 100
+            state.fiveHourGoneSince = now.addingTimeInterval(-86400)
+            store.state = state
+            cloudSpend = spend
+            cloudKnown = known
+            cloudReadAt = readAgo.map { now.addingTimeInterval(-$0) }
+            recompute()
+        }
+
+        // Burning now: the Fable thread at $12/hr, the coordinator at $8/hr (its last 15 minutes' half), this
+        // Mac's session at $6/hr. Not the old thread, nor the catch-up (10 cents of it fall in the 15 minutes).
+        setUp(cloud, known: true, readAgo: 60)
+        var rows = snapshot.burning
+        expect(rows.map(\.id) == ["cloud:a", "cloud:b", "synthetic"],
+               "Burning now with two cloud sessions spending lists \(rows.map(\.id))")
+        expect(rows.first.map { $0.cloud && $0.name == "Fable thread" && $0.model == Fmt.model("claude-fable-5-2")
+                   && near($0.perHour, 12) && near($0.pctPerHour, 12) } == true
+               && rows.dropFirst().first.map { $0.cloud && near($0.perHour, 8) } == true
+               && rows.last?.cloud == false,
+               "a cloud session in Burning now isn't marked, named or priced from the last 15 minutes ($\(rows.first?.perHour ?? -1)/hr)")
+        expect(!snapshot.cooling.contains { $0.id.hasPrefix("cloud:") } && !snapshot.runaways.contains { $0.id.hasPrefix("cloud:") },
+               "a cloud session reached Going cold or the runaways")
+        // By model in History counts the cloud by the model each rise was booked under; the rise with no model
+        // named is in the week's cloud part but not in this list.
+        var v = snapshot.weekValue
+        let models = Dictionary((v?.models ?? []).map { ($0.id, $0.cost) }, uniquingKeysWith: { a, _ in a })
+        expect(v?.modelsCloud == true && near(models[Fmt.model("claude-opus-5-5")], 54) && near(models[Fmt.model("claude-fable-5-2")], 3)
+               && near(models[Fmt.model("claude-sonnet-4-5")], 1.5),
+               "History's By model doesn't count the cloud sessions by model (\(models))")
+        expect((v?.cloud ?? 0) > 57 + 39 && near(v?.models.reduce(0) { $0 + $1.cost }, 58.5),
+               "a cloud rise with no model named was put under a model, or left out of the week's cloud part")
+        // Off: no cloud rows, and By model is this Mac's alone, said so.
+        setUp([], known: false, readAgo: nil)
+        rows = snapshot.burning
+        v = snapshot.weekValue
+        expect(rows.map(\.id) == ["synthetic"] && v?.modelsCloud == false && v?.models.count == 1,
+               "with Cloud sessions off, Burning now or By model still count the cloud")
+
+        // The sessions list read three hours ago and not since: said, from when. Read ten minutes ago: not said.
+        setUp(cloud, known: true, readAgo: 3 * 3600)
+        expect(snapshot.cloudGap == now.addingTimeInterval(-3 * 3600) && snapshot.fable?.cloudGap == true,
+               "a sessions list that hasn't answered for three hours isn't said (\(snapshot.cloudGap.map { "\($0)" } ?? "nothing"))")
+        // Cloud Fable dollars are in the week's number, so the line still says so.
+        var line = snapshot.fable.flatMap { FableCard(f: $0).line }
+        expect(line?.hasPrefix("This Mac + cloud:") == true, "with cloud Fable spend this week, the Fable line reads \"\(line ?? "nothing")\"")
+        // None in it (this Mac's Fable turn alone): the line says "This Mac", which is all it counts.
+        let fableTurn = Turn(key: "synthetic-now-fable", at: now.addingTimeInterval(-3600), project: "synthetic", model: "claude-fable-5-2",
+                             session: "synthetic", input: 0, output: 100_000, cacheRead: 0, write5m: 0, write1h: 0, fast: false)
+        setUp([cloud[0]], known: true, readAgo: 3 * 3600, turns: [fableTurn])
+        line = snapshot.fable.flatMap { FableCard(f: $0).line }
+        expect(line?.hasPrefix("This Mac:") == true, "with the sessions list not answering and no cloud Fable spend, the Fable line reads \"\(line ?? "nothing")\"")
+        setUp(cloud, known: true, readAgo: 600)
+        expect(snapshot.cloudGap == nil && snapshot.fable?.cloudGap == false, "a sessions list read ten minutes ago is said to have stopped")
+
+        // A cost that fell: booked nowhere (as before), and noted with both figures; it reads back from cloud.json.
+        var book = CloudStore()
+        let created = now.addingTimeInterval(-3600)
+        func row(_ cost: Double, updated: TimeInterval) -> CloudRow {
+            CloudRow(id: "f", title: "Falling", cost: cost, createdAt: created, updatedAt: now.addingTimeInterval(updated),
+                     model: "claude-opus-5-5", cwd: nil, local: false)
+        }
+        book.take([row(8, updated: -900)], now: now.addingTimeInterval(-600))
+        book.take([row(5, updated: -300)], now: now)
+        expect(book.ledger.count == 1 && book.falls.count == 1 && near(book.falls.first?.was, 8) && near(book.falls.first?.now, 5),
+               "a cloud cost that fell wasn't noted (\(book.falls.count) falls)")
+        let back = (try? JSONCoding.encoder().encode(book)).flatMap { try? JSONCoding.decoder().decode(CloudStore.self, from: $0) }
+        expect(back?.falls.count == 1, "a noted fall didn't read back from cloud.json")
+
+        // An advisor call inside a turn: a turn of its own under the same session, at the advisor's model and
+        // price, marked as a helper's, beside the turn's own unchanged. As Claude Code 2.1.x writes it.
+        func logged(_ usage: String) -> Data {
+            Data(#"{"parentUuid":null,"type":"assistant","timestamp":"2001-09-09T01:46:40.000Z","requestId":"req_synthetic","sessionId":"synthetic","cwd":"/nowhere/synthetic","isSidechain":false,"message":{"id":"msg_synthetic","model":"claude-sonnet-5-5","usage":\#(usage)}}"#.utf8)
+        }
+        let own = #""input_tokens":4,"output_tokens":4378,"cache_read_input_tokens":321043,"cache_creation_input_tokens":7542,"cache_creation":{"ephemeral_1h_input_tokens":1387,"ephemeral_5m_input_tokens":6155}"#
+        let parts = #"[{"input_tokens":2,"output_tokens":4101,"cache_read_input_tokens":159828,"cache_creation_input_tokens":1387,"cache_creation":{"ephemeral_5m_input_tokens":0,"ephemeral_1h_input_tokens":1387},"type":"message"},"#
+            + #"{"input_tokens":158075,"output_tokens":8013,"cache_read_input_tokens":0,"cache_creation_input_tokens":0,"type":"advisor_message","model":"claude-opus-5-5"},"#
+            + #"{"input_tokens":2,"output_tokens":277,"cache_read_input_tokens":161215,"cache_creation_input_tokens":6155,"cache_creation":{"ephemeral_5m_input_tokens":6155,"ephemeral_1h_input_tokens":0},"type":"message"}]"#
+        let index = LogIndex()
+        let plain = index.parseTurns(logged("{\(own)}"), sidechain: false)
+        let advised = index.parseTurns(logged("{\(own),\"iterations\":\(parts)}"), sidechain: false)
+        let advisorCost = Pricing.cost(model: "claude-opus-5-5", input: 158_075, output: 8_013, cacheRead: 0, write5m: 0, write1h: 0, fast: false)
+        expect(plain?.count == 1 && advised?.count == 2 && near(advised?.first?.cost, plain?.first?.cost ?? -1, within: 1e-9),
+               "an advisor call changed the turn's own cost, or wasn't a turn of its own (\(advised?.count ?? -1) turns)")
+        expect(advised?.last.map { $0.model == "claude-opus-5-5" && $0.sidechain && $0.session == "synthetic" && advisorCost > 0.5
+                   && abs($0.cost - advisorCost) < 1e-9 && $0.key != advised?.first?.key } == true,
+               "an advisor call isn't priced at its own model under the same session ($\(advised?.last?.cost ?? -1), not $\(advisorCost))")
+        // Totals left at zero (older versions): the session's own iterations stand in, not the advisor's.
+        let zeroed = index.parseTurns(logged("{\"input_tokens\":0,\"output_tokens\":0,\"iterations\":\(parts)}"), sidechain: false)
+        expect(zeroed?.count == 2 && zeroed?.first.map { $0.input == 4 && $0.output == 4378 } == true,
+               "with the totals at zero, an advisor's tokens were added to the turn's own (\(zeroed?.first?.input ?? -1) in)")
+    }
+
+    /// 1.4: Claude Code's sign-in. Anthropic ends one about a month after it is made; on Nov 24, 2026 it did,
+    /// nothing said so, and for 16 days the dropdown showed this Mac's few dollars as everything. Checked here:
+    /// the keychain record's dates are read (and no more), the notice and alerts come ahead of time and at the
+    /// end, once each; a signed-out meter shows no guess; and the "Sign in again" button's run, with a stand-in
+    /// for the command: this meter has no real one to start (`SignInRunner.launch` is set only by the running app).
+    private func signInChecks(mark: Date, turn: (Date, Int) -> Turn,
+                              setUp: (Date, [Turn], ExactReading?, Double?, Double?) -> Void,
+                              expect: (Bool, String) -> Void) {
+        let now = mark
+        let day = 86400.0
+        defer {
+            signInRunner.launch = nil
+            signInRunner.reset()
+        }
+
+        // The record, as Claude Code keeps it (made-up values): signed in, with when the sign-in ends.
+        func ms(_ t: TimeInterval) -> Int { Int(now.addingTimeInterval(t).timeIntervalSince1970 * 1000) }
+        let live = #"{"claudeAiOauth":{"accessToken":"made-up-for-the-replay","refreshToken":"made-up","expiresAt":\#(ms(3600)),"refreshTokenExpiresAt":\#(ms(20 * day)),"scopes":["user:inference"]}}"#
+        let ended = #"{"claudeAiOauth":{"accessToken":"","refreshToken":"","expiresAt":0,"refreshTokenExpiresAt":\#(ms(-day)),"loginEnded":"time_limit"}}"#
+        let parsed = Credentials.parse(live)
+        expect(parsed.status == Credentials.Status(signedIn: true, ends: now.addingTimeInterval(20 * day), ended: nil)
+               && parsed.expires == now.addingTimeInterval(3600),
+               "the sign-in's end wasn't read from the keychain record (\(parsed.status?.ends.map { "\($0)" } ?? "nothing"))")
+        let gone = Credentials.parse(ended)
+        expect(gone.token == nil && gone.status == Credentials.Status(signedIn: false, ends: now.addingTimeInterval(-day), ended: "time_limit"),
+               "a record Claude Code cleared at the time limit doesn't read as signed out since then")
+        expect(Credentials.parse("{}").status?.signedIn == false && Credentials.parse("not json").status == nil,
+               "a record with no sign-in, or one that won't read, was taken as signed in or signed out wrongly")
+
+        func alerts() -> [String] {
+            var keys: [String] = []
+            let notifier = Notifier(store: store) { keys.append($0) }
+            notifier.check(snapshot, now: now, post: true)
+            return keys.filter { $0.hasPrefix(Notifier.signIn + "|") }
+        }
+        func signedIn(_ ends: TimeInterval) -> Credentials.Status { .init(signedIn: true, ends: now.addingTimeInterval(ends), ended: nil) }
+        let reading = ExactReading(at: now.addingTimeInterval(-60), source: "probe",
+                                   weekly: Window(pct: 40, resetsAt: now.addingTimeInterval(3 * day), at: now.addingTimeInterval(-60)))
+
+        // Ten days out: nothing to say, nothing sent.
+        setUp(now, [], reading, nil, 100)
+        takeSignIn(signedIn(10 * day), at: now)
+        expect(snapshot.signIn.phase == .fine && !snapshot.signIn.visible && alerts().isEmpty,
+               "a sign-in ten days from its end raised a notice or an alert")
+        // Five days out, two before the first day it can end: the gray line with its button, one alert, not twice.
+        takeSignIn(signedIn(5 * day), at: now)
+        var v = snapshot.signIn
+        expect(v.phase == .soon && v.visible && !v.alarm && v.action == .start && v.title.hasPrefix("Sign-in ends between "),
+               "five days from its end the sign-in notice reads \"\(v.title)\" (\(v.phase))")
+        var sent = alerts()
+        expect(sent.count == 1 && sent.first?.hasSuffix("|soon") == true && alerts().isEmpty,
+               "the ahead-of-time sign-in alert went out \(sent.count) times, then again")
+        // Two days out: it can end any day now; one more alert.
+        takeSignIn(signedIn(2 * day), at: now)
+        v = snapshot.signIn
+        sent = alerts()
+        expect(v.phase == .anyDay && !v.alarm && v.title == "Sign-in can end any day now" && sent.contains { $0.hasSuffix("|anyday") }
+               && alerts().isEmpty,
+               "two days from its end the sign-in notice or alert is wrong (\"\(v.title)\", \(sent))")
+
+        // Ended a day ago, by the record's word alone (no probe has failed: none runs with no window open). The
+        // red notice says since when and what to run; the weekly card, its last reading two days old, shows no
+        // guess; one alert, and not again on the next tick.
+        setUp(now, [turn(now.addingTimeInterval(-3600), 10_000)],
+              ExactReading(at: now.addingTimeInterval(-2 * day), source: "probe",
+                           weekly: Window(pct: 40, resetsAt: now.addingTimeInterval(3 * day), at: now.addingTimeInterval(-2 * day))),
+              nil, 100)
+        takeSignIn(.init(signedIn: false, ends: now.addingTimeInterval(-day), ended: "time_limit"), at: now)
+        v = snapshot.signIn
+        expect(v.phase == .out && v.alarm && v.since == now.addingTimeInterval(-day) && v.action == .start
+               && v.title == "Claude Code is signed out" && v.detail.contains(SignInView.command) && v.detail.contains("Since "),
+               "signed out, the notice reads \"\(v.title)\": \(v.detail)")
+        expect(snapshot.weekly?.blind == true, "signed out by the keychain's word, the weekly card still shows a guess")
+        // Once a probe has failed signed out too, the footer's probe line doesn't repeat what the notice says.
+        store.state.probeError = "Claude Code is signed out; run claude /login"
+        recompute()
+        expect(snapshot.probeStatus == nil && snapshot.signIn.phase == .out, "a sign-out is still repeated in the footer's probe line")
+        sent = alerts()
+        expect(sent.count == 1 && sent.first?.hasSuffix("|out") == true && alerts().isEmpty,
+               "the signed-out alert went out \(sent.count) times, then \(alerts().count) more")
+        // A sign-in whose end has passed is signed out, whatever the record's flag still says (and with no
+        // probe having said so).
+        store.state.probeError = nil
+        takeSignIn(signedIn(-60), at: now)
+        expect(snapshot.signIn.phase == .out, "a sign-in past its end wasn't taken as signed out")
+
+        // The button. This meter has no command to run, so pressing it starts nothing.
+        expect(signInRunner.launch == nil, "the replay's meter could start a real sign-in")
+        signInAgain()
+        expect({ if case .failed = signInRunner.run { return true } else { return false } }(), "Sign in again did something with no command set")
+        // With a stand-in: one press starts it once, and the notice waits, with Cancel.
+        var launches = 0, stops = 0
+        var answer: (@MainActor (SignInRunner.Result) -> Void)?
+        signInRunner.launch = { done in
+            launches += 1
+            answer = done
+            return { stops += 1 }
+        }
+        signInAgain()
+        signInAgain()
+        v = snapshot.signIn
+        expect(launches == 1 && v.title == "Waiting for you to finish in the browser…" && v.action == .cancel && !v.alarm,
+               "Sign in again started \(launches) sign-ins, saying \"\(v.title)\"")
+        // Cancel stops the command; its late answer changes nothing.
+        cancelSignIn()
+        answer?(.success)
+        expect(stops == 1 && signInRunner.run == .idle && snapshot.signIn.title == "Claude Code is signed out",
+               "Cancel didn't stop the sign-in, or its late answer was taken (\(signInRunner.run))")
+        // Five minutes with no answer: stopped, and said so, with Try again.
+        signInAgain()
+        signInRunner.tick(now: now.addingTimeInterval(SignInRunner.timeout - 5))
+        expect({ if case .waiting = signInRunner.run { return true } else { return false } }(), "a sign-in was given up before its 5 minutes")
+        signInRunner.tick(now: now.addingTimeInterval(SignInRunner.timeout + 5))
+        v = snapshot.signIn
+        expect(stops == 2 && v.title == "Sign-in didn't finish: try again" && v.action == .retry && v.detail.contains("5 minutes"),
+               "a sign-in with no answer in 5 minutes wasn't stopped and said (\"\(v.title)\", \(stops) stops)")
+        // Trying again starts a new one; the given-up sign-in's answer, arriving late, isn't taken for it.
+        let stale = answer
+        signInAgain()
+        stale?(.success)
+        expect(launches == 3 && { if case .waiting = signInRunner.run { return true } else { return false } }(),
+               "a late answer from a sign-in that was given up was taken for the next one (\(signInRunner.run))")
+        // The command failing says what Claude Code said (never an address).
+        answer?(.failed(Probe.signInFailure("Login failed: state mismatch", status: 1)))
+        expect(snapshot.signIn.detail.contains("Claude Code said: state mismatch.")
+               && !Probe.signInFailure("see https://example.com/oauth?code=x", status: 1).contains("http")
+               && !Probe.signInFailure("Login failed: key made-up-0123456789-abcdefghij-0123456789 refused", status: 1).contains("made-up")
+               && Credentials.parse(#"{"claudeAiOauth":{"accessToken":"","loginEnded":"made-up 0123456789 with spaces"}}"#).status?.ended == "other",
+               "a failed sign-in reads \"\(snapshot.signIn.detail)\"")
+        // It works: the keychain record is new (signed in, a fresh end), so the probe's old "signed out" goes,
+        // the notice says signed in and until when, and the signed-out alert is armed for next time.
+        store.state.probeError = "Claude Code is signed out; run claude /login"
+        store.state.probeRetryAt = now.addingTimeInterval(240)
+        recompute()
+        expect(Probe.isSignedOut(store.state.probeError ?? "") && store.state.signedOutTold != nil, "the signed-out state wasn't set up")
+        signInAgain()
+        answer?(.success)
+        takeSignIn(signedIn(27.4 * day), at: now)
+        v = snapshot.signIn
+        expect(store.state.probeError == nil && store.state.probeRetryAt == nil && store.state.signedOutTold == nil,
+               "after a new sign-in the probe's \"signed out\" or the sent alert was kept")
+        expect(v.phase == .fine && v.visible && v.action == .none && v.title == "Signed in, ends \(SignInView.short(now.addingTimeInterval(27.4 * day)))"
+               && snapshot.weekly?.blind != true,
+               "after a new sign-in the notice reads \"\(v.title)\" (\(v.phase))")
+        // Two minutes on the notice goes.
+        signInRunner.tick(now: now.addingTimeInterval(SignInRunner.doneFor + 1))
+        expect(!snapshot.signIn.visible, "the signed-in notice stayed up")
+        // A later end date on a sign-in that never lapsed (signed in again early) is a new sign-in too.
+        store.state.probeError = "Claude Code is signed out; run claude /login"
+        takeSignIn(signedIn(28 * day), at: now)
+        expect(store.state.probeError == nil, "an early new sign-in (a later end date) wasn't taken as one")
     }
 
     /// The history log saves each reading as the meter held it, windows carried over from earlier

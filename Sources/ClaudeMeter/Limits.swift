@@ -148,6 +148,11 @@ struct PersistedState: Codable {
     var sessionReadAt: Date?
     /// The menu bar's cap warning, for other tools to read (`CapWarning`, `Meter.shareWarning`). Nothing here reads it back.
     var capWarning: CapWarning?
+    /// Claude Code's sign-in as the keychain record last described it (1.4, `SignInRecord`): whether there is
+    /// one and when Anthropic ends it. Dates only, never the token.
+    var signIn: SignInRecord?
+    /// When the signed-out notification went out, so it goes once per sign-out; cleared by the next sign-in.
+    var signedOutTold: Date?
     /// The week as the last usage report listed it, for the probe gate with no 5-hour limit. Not saved.
     var reportWeek: Window?
     /// A field was there but wouldn't read, so it fell back to its default. Not saved: it tells the
@@ -156,7 +161,7 @@ struct PersistedState: Codable {
 
     enum CodingKeys: String, CodingKey {
         case lastExact, checks, calibration, probeError, probeRetryAt, tapSeen, notified, fable, fableChecked, fableNone, sessionResets
-        case fiveHourGoneSince, noSessionReads, sessionReadAt, capWarning
+        case fiveHourGoneSince, noSessionReads, sessionReadAt, capWarning, signIn, signedOutTold
     }
 
     init() {}
@@ -184,6 +189,9 @@ struct PersistedState: Codable {
         // Worked out again within seconds of launch, so one that won't read (another version's shape) is
         // dropped, not a reason to set the whole file aside.
         capWarning = (try? c.decodeIfPresent(CapWarning.self, forKey: .capWarning)) ?? nil
+        // Read again from the keychain within seconds of launch, so likewise.
+        signIn = (try? c.decodeIfPresent(SignInRecord.self, forKey: .signIn)) ?? nil
+        signedOutTold = field(Date.self, .signedOutTold)
         damaged = bad
     }
 }

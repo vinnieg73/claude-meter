@@ -13,6 +13,11 @@ final class Notifier: NSObject, UNUserNotificationCenterDelegate {
     /// replay's "backed by a reading" check of the 5-hour and weekly thresholds leaves them alone.
     nonisolated static let weekPace = "pace-week"
     nonisolated static let fable = "fable"
+    /// Claude Code's sign-in (1.4): "signin|<its end>|soon" three days before the first day it can end,
+    /// "…|anyday" on that day, and "signin|<when>|out" once signed out (once per sign-out: `signedOutTold`).
+    nonisolated static let signIn = "signin"
+    /// A click on one of those opens the dropdown, where the "Sign in again" button is.
+    var onSignInClick: (@MainActor () -> Void)?
     private var currentReset: Date?
     private var peak = 0.0
     /// The restart the peak was last set for: Anthropic resetting a window's usage early starts it again.
@@ -46,6 +51,16 @@ final class Notifier: NSObject, UNUserNotificationCenterDelegate {
                                             withCompletionHandler completionHandler:
                                             @escaping (UNNotificationPresentationOptions) -> Void) {
         completionHandler([.banner, .list, .sound])
+    }
+
+    /// A click on a banner: the sign-in ones open the dropdown at their button. The rest do as before (nothing).
+    nonisolated func userNotificationCenter(_ center: UNUserNotificationCenter, didReceive response: UNNotificationResponse,
+                                            withCompletionHandler completionHandler: @escaping () -> Void) {
+        let kind = response.notification.request.content.userInfo["kind"] as? String
+        if kind == Self.signIn {
+            Task { @MainActor in self.onSignInClick?() }
+        }
+        completionHandler()
     }
 
     nonisolated private static func allows(_ status: UNAuthorizationStatus) -> Bool {
@@ -153,8 +168,49 @@ final class Notifier: NSObject, UNUserNotificationCenterDelegate {
             }
         }
 
-        // Exact readings stopped while you work: once per last reading, so a new reading re-arms it.
-        if let since = s.readingsStoppedSince {
+        // Claude Code's sign-in (1.4). Anthropic ends one about a month after it is made, and when it did on
+        // Nov 24 nothing said so for 16 days. Said ahead of time, twice (three days before the first day it
+        // can end, and on that day), and once when it has ended; each says where the button is.
+        let signIn = s.signIn
+        switch signIn.phase {
+        case .soon, .anyDay:
+            if let ends = signIn.ends, let first = signIn.firstEnd {
+                if signIn.phase == .anyDay {
+                    // Counts as the earlier one too: a meter first opened this late says it once, not twice.
+                    once(Self.signIn, ends, "soon", now: now, title: "", body: "", silent: true)
+                    once(Self.signIn, ends, "anyday", now: now,
+                         title: "Claude Code's sign-in can end any day now",
+                         body: "By \(Fmt.when(ends)) at the latest. Click to open Claude Meter and press Sign in again.",
+                         kind: Self.signIn)
+                } else {
+                    once(Self.signIn, ends, "soon", now: now,
+                         title: "Claude Code's sign-in ends soon",
+                         body: "Between \(Fmt.day(first)) and \(Fmt.day(ends)). Click to open Claude Meter and press Sign in again.",
+                         kind: Self.signIn)
+                }
+            }
+        case .out:
+            if store.state.signedOutTold == nil, !pending.contains(Self.signIn) {
+                pending.insert(Self.signIn)
+                let key = "\(Self.signIn)|\(Int((signIn.since ?? now).timeIntervalSince1970))|out"
+                deliver(key: key, title: "Claude Code is signed out",
+                        body: "Claude Meter can't read your weekly %, Fable limit or cloud sessions until you sign in. "
+                            + "Click to open it and press Sign in again.",
+                        kind: Self.signIn) { [weak self] ok in
+                    guard let self else { return }
+                    self.pending.remove(Self.signIn)
+                    guard ok else { return }
+                    self.store.state.signedOutTold = now
+                    self.store.save()
+                }
+            }
+        case .fine:
+            break
+        }
+
+        // Exact readings stopped while you work: once per last reading, so a new reading re-arms it. Not while
+        // signed out: the sign-in notice above already says why, and what to do.
+        if let since = s.readingsStoppedSince, signIn.phase != .out {
             let why = s.probeError.map { " The probe says: \($0)." } ?? ""
             once("stalled", since, "0", now: now,
                  title: "Claude Meter stopped getting exact readings",
@@ -178,7 +234,7 @@ final class Notifier: NSObject, UNUserNotificationCenterDelegate {
     /// once macOS has taken it.
     /// `silent`: recorded as sent without a banner of its own (another one this tick covers it).
     private func once(_ kind: String, _ resets: Date, _ detail: String, now: Date, title: String, body: String,
-                      silent: Bool = false) {
+                      silent: Bool = false, kind clickKind: String? = nil) {
         let key = "\(kind)|\(Int(resets.timeIntervalSince1970))|\(detail)"
         let sent = store.state.notified.contains { stored in
             let parts = stored.split(separator: "|")
@@ -187,7 +243,7 @@ final class Notifier: NSObject, UNUserNotificationCenterDelegate {
         }
         guard !sent, !pending.contains(key) else { return }
         pending.insert(key)
-        deliver(key: key, title: title, body: body, silent: silent) { [weak self] ok in
+        deliver(key: key, title: title, body: body, silent: silent, kind: clickKind) { [weak self] ok in
             guard let self else { return }
             self.pending.remove(key)
             guard ok else { return }
@@ -229,7 +285,8 @@ final class Notifier: NSObject, UNUserNotificationCenterDelegate {
         deliver(key: key, title: "Claude 5-hour window reset", body: "You're back to a full window.")
     }
 
-    private func deliver(key: String, title: String, body: String, silent: Bool = false,
+    /// `kind`: carried on the banner, so a click on it can be told apart (`didReceive`).
+    private func deliver(key: String, title: String, body: String, silent: Bool = false, kind: String? = nil,
                          done: (@MainActor (Bool) -> Void)? = nil) {
         if let sink {
             sink(key)
@@ -242,6 +299,7 @@ final class Notifier: NSObject, UNUserNotificationCenterDelegate {
         content.title = title
         content.body = body
         content.sound = .default
+        if let kind { content.userInfo = ["kind": kind] }
         center.add(UNNotificationRequest(identifier: UUID().uuidString, content: content, trigger: nil)) { error in
             Task { @MainActor in done?(error == nil) }
         }

@@ -73,6 +73,16 @@ struct CloudSpend: Codable {
     }
 }
 
+/// A session's cost that came back lower than the read before had it (1.4). Booked nowhere: the lower cost
+/// is the new base, as before. Kept so `--status` can say whether it ever happens.
+struct CloudFall: Codable {
+    var seen: Date
+    var session: String
+    var title: String
+    var was: Double
+    var now: Double
+}
+
 /// `cloud.json`: the sessions as last read and the spend booked from them.
 struct CloudStore: Codable {
     var sessions: [String: CloudSession] = [:]
@@ -81,6 +91,9 @@ struct CloudStore: Codable {
     /// Remote Control sessions run on this Mac. Their transcripts already price this work, so it is shown
     /// nowhere; kept only to reconcile the two later.
     var rcChild: [CloudSpend] = []
+    /// Costs that fell between two reads (1.4): kept to see whether Anthropic ever lowers a session's cost.
+    /// Nothing is counted from them; the last 50.
+    var falls: [CloudFall] = []
     /// "ok", "signed_out", "error" or "rate_limited", from the last read.
     var state: String?
     /// The last read that answered, and the last one tried.
@@ -91,6 +104,7 @@ struct CloudStore: Codable {
     /// Sessions outlive their spend: one that drops off the list and comes back after its record went
     /// would be booked whole again.
     static let keepSessions: TimeInterval = 60 * 86400
+    static let keepFalls = 50
 
     init(ledger: [CloudSpend] = []) { self.ledger = ledger }
 
@@ -99,6 +113,7 @@ struct CloudStore: Codable {
         sessions = try c.decodeIfPresent([String: CloudSession].self, forKey: .sessions) ?? [:]
         ledger = try c.decodeIfPresent([CloudSpend].self, forKey: .ledger) ?? []
         rcChild = try c.decodeIfPresent([CloudSpend].self, forKey: .rcChild) ?? []
+        falls = try c.decodeIfPresent([CloudFall].self, forKey: .falls) ?? []
         state = try c.decodeIfPresent(String.self, forKey: .state)
         readAt = try c.decodeIfPresent(Date.self, forKey: .readAt)
         triedAt = try c.decodeIfPresent(Date.self, forKey: .triedAt)
@@ -118,6 +133,9 @@ struct CloudStore: Codable {
                     let at = moved ? (updated ?? now) : now
                     book(CloudSpend(at: at, from: min(s.seenAt, at), seen: now, session: row.id, title: row.title,
                                     cost: delta, model: row.model ?? s.model), local: row.local || s.local)
+                } else if delta < -0.005, !(row.local || s.local) {
+                    falls.append(CloudFall(seen: now, session: row.id, title: row.title, was: s.cost, now: cost))
+                    if falls.count > Self.keepFalls { falls.removeFirst(falls.count - Self.keepFalls) }
                 }
                 s.cost = cost
                 s.title = row.title
@@ -281,7 +299,7 @@ enum CloudSessions {
     }
 
     /// Blocking work (the keychain, which can wait on a macOS prompt; the file system) on a utility thread.
-    private static func offMain<T>(_ work: @escaping @Sendable () -> T) async -> T {
+    static func offMain<T>(_ work: @escaping @Sendable () -> T) async -> T {
         await withCheckedContinuation { continuation in
             DispatchQueue.global(qos: .utility).async { continuation.resume(returning: work()) }
         }
@@ -301,7 +319,7 @@ enum CloudSessions {
     }
 
     /// One GET. On 401/403 the sign-in is read once more (Claude Code may have refreshed it) and tried again.
-    private static func fetch(_ query: [URLQueryItem], retried: Bool = false) async -> Fetched {
+    static func fetch(_ query: [URLQueryItem], retried: Bool = false) async -> Fetched {
         guard let creds = await offMain({ Credentials.current(forceReload: retried) }) else { return .failure("signed_out") }
         guard let root = Self.base, var comps = URLComponents(url: root, resolvingAgainstBaseURL: false) else { return .failure("error") }
         comps.queryItems = query
@@ -369,7 +387,7 @@ enum CloudSessions {
     }
 
     /// Cloud ids that Claude Code processes on this Mac bridged (Remote Control), from their session files.
-    private static func bridgedSessionIDs() -> Set<String> {
+    static func bridgedSessionIDs() -> Set<String> {
         let config = ShellEnv.claudeConfigDir.map { URL(fileURLWithPath: ($0 as NSString).expandingTildeInPath) }
             ?? FileManager.default.homeDirectoryForCurrentUser.appendingPathComponent(".claude")
         let dir = config.appendingPathComponent("sessions")
@@ -388,7 +406,7 @@ enum CloudSessions {
 
     /// Where this week counts from, by the last reading's weekly window (its early reset, if it had one);
     /// the last 7 days when no week is known.
-    private static func weekBegin(_ state: PersistedState, now: Date) -> Date {
+    static func weekBegin(_ state: PersistedState, now: Date) -> Date {
         if let w = state.lastExact?.weekly, now < w.resetsAt {
             return max(w.resetsAt.addingTimeInterval(-7 * 86400), w.restartedAt ?? .distantPast)
         }
@@ -410,7 +428,10 @@ enum CloudSessions {
             "cloud this week: \(Fmt.dollars(week.total)) across \(week.byTitle.count) titles since \(Fmt.when(begin)) "
                 + "(\(cloud) cloud sessions known, \(store.ledger.count) spend entries, \(store.rcChild.count) Remote Control entries not counted)",
             "cloud today: \(Fmt.dollars(today.total)) across \(today.byTitle.count) titles",
-        ]
+        ] + (store.falls.last.map { f in
+            ["cloud costs that fell: \(store.falls.count) seen, the last \(Fmt.dollars(f.was)) to \(Fmt.dollars(f.now)) "
+                + "on \(Fmt.when(f.seen)) (\(f.title)); nothing is counted from a fall"]
+        } ?? [])
     }
 
     /// One read run to its end for a caller that can't wait on it asynchronously (`--cloud-check`, the replay's
@@ -502,6 +523,11 @@ final class CloudFeed {
         }
     }
 
+    /// Reads at the next tick instead of waiting out the 5 minutes: right after a sign-in (1.4).
+    func pollSoon() {
+        if enabled { nextPoll = .distantPast }
+    }
+
     /// From the meter's 10-second tick.
     func tick(now: Date = Date()) {
         guard enabled, !running, now >= nextPoll else { return }
@@ -532,7 +558,21 @@ final class CloudFeed {
 /// `Credentials`). Held in memory only: never written, logged or refreshed here.
 enum Credentials {
     struct Value { let token: String; let org: String?; let expires: Date? }
+
+    /// What the saved record says about the sign-in itself (1.4): whether there is one, and when Anthropic
+    /// ends it. Dates and a reason only; it has no field a token could sit in.
+    struct Status: Equatable {
+        /// A sign-in is saved (an access token is there). False once Claude Code has cleared it.
+        var signedIn: Bool
+        /// When this sign-in stops for good (`refreshTokenExpiresAt`): Anthropic ends a claude.ai sign-in at a
+        /// fixed date however much it is used. Claude Code says it "ends between" three days before this and this.
+        var ends: Date?
+        /// Why Claude Code cleared it ("time_limit"), when it says.
+        var ended: String?
+    }
+
     nonisolated(unsafe) private static var cached: Value?
+    nonisolated(unsafe) private static var cachedStatus: Status?
     nonisolated(unsafe) private static var loadedAt = Date.distantPast
     private static let lock = NSLock()
     private static let minReload: TimeInterval = 15
@@ -543,30 +583,77 @@ enum Credentials {
         if !forceReload, let c = cached, (c.expires ?? .distantFuture) > Date().addingTimeInterval(60) { return c }
         // Each read runs /usr/bin/security; while the saved sign-in stays expired, at most every 15 s.
         if Date().timeIntervalSince(loadedAt) < minReload { return cached }
-        loadedAt = Date()
-        cached = load()
+        reload()
         return cached
     }
 
-    /// Drops the in-memory copy (the setting was turned off).
+    /// The sign-in's state from a fresh look at the keychain (at most every 15 s), which also renews the copy
+    /// `current` hands out: a sign-in made a minute ago is used at once. Nil when the keychain didn't answer
+    /// (locked, or macOS's prompt refused): not known, which is not the same as signed out.
+    static func status() -> Status? {
+        lock.lock()
+        defer { lock.unlock() }
+        if Date().timeIntervalSince(loadedAt) >= minReload { reload() }
+        return cachedStatus
+    }
+
+    /// Drops the in-memory copy (the setting was turned off, or a new sign-in was just made).
     static func forget() {
         lock.lock()
         defer { lock.unlock() }
         cached = nil
+        cachedStatus = nil
         loadedAt = .distantPast
     }
 
-    private static func load() -> Value? {
-        guard let raw = keychainSecret(service: "Claude Code-credentials"),
-              let obj = (try? JSONSerialization.jsonObject(with: Data(raw.utf8))) as? [String: Any],
-              let oauth = obj["claudeAiOauth"] as? [String: Any],
-              let token = oauth["accessToken"] as? String, !token.isEmpty else { return nil }
-        let expires = (oauth["expiresAt"] as? NSNumber).map { Date(timeIntervalSince1970: $0.doubleValue / 1000) }
-        return Value(token: token, org: organization(), expires: expires)
+    private static func reload() {
+        loadedAt = Date()
+        switch keychainItem(service: "Claude Code-credentials") {
+        case .found(let raw):
+            let parsed = parse(raw)
+            cached = parsed.token.map { Value(token: $0, org: organization(), expires: parsed.expires) }
+            cachedStatus = parsed.status
+        case .missing:
+            // No record at all: Claude Code was never signed in here, or was signed out by hand.
+            cached = nil
+            cachedStatus = Status(signedIn: false, ends: nil, ended: nil)
+        case .unreadable:
+            cached = nil
+            cachedStatus = nil
+        }
+    }
+
+    /// The record's fields. The token goes only to `current`'s in-memory copy; the status carries none of it.
+    /// Internal for the replay's synthetic checks, which hand it a made-up record.
+    static func parse(_ raw: String) -> (token: String?, expires: Date?, status: Status?) {
+        guard let obj = (try? JSONSerialization.jsonObject(with: Data(raw.utf8))) as? [String: Any] else { return (nil, nil, nil) }
+        guard let oauth = obj["claudeAiOauth"] as? [String: Any] else {
+            return (nil, nil, Status(signedIn: false, ends: nil, ended: nil)) // a record with no claude.ai sign-in in it
+        }
+        func date(_ key: String) -> Date? {
+            (oauth[key] as? NSNumber).flatMap { $0.doubleValue > 0 ? Date(timeIntervalSince1970: $0.doubleValue / 1000) : nil }
+        }
+        let token = (oauth["accessToken"] as? String).flatMap { $0.isEmpty ? nil : $0 }
+        // Why Claude Code ended it ("time_limit"): a short plain word is kept as it is, anything else as "other",
+        // so nothing unexpected from the record can reach state.json.
+        let ended = (oauth["loginEnded"] as? String).flatMap { why -> String? in
+            if why.isEmpty { return nil }
+            return why.count <= 32 && why.allSatisfy({ $0.isASCII && ($0.isLetter || $0.isNumber || $0 == "_" || $0 == "-") }) ? why : "other"
+        }
+        let status = Status(signedIn: token != nil && ended == nil, ends: date("refreshTokenExpiresAt"), ended: ended)
+        return (token, date("expiresAt"), status)
+    }
+
+    enum Item {
+        case found(String)
+        /// macOS says there is no such item (`security` exits 44).
+        case missing
+        /// Locked, refused or anything else: nothing can be said.
+        case unreadable
     }
 
     /// `security` asks macOS for the item; the first time, macOS may ask you to allow it.
-    static func keychainSecret(service: String) -> String? {
+    static func keychainItem(service: String) -> Item {
         let p = Process()
         p.executableURL = URL(fileURLWithPath: "/usr/bin/security")
         p.arguments = ["find-generic-password", "-s", service, "-w"]
@@ -574,12 +661,17 @@ enum Credentials {
         p.standardOutput = out
         p.standardError = FileHandle.nullDevice
         p.standardInput = FileHandle.nullDevice
-        do { try p.run() } catch { return nil }
+        do { try p.run() } catch { return .unreadable }
         let data = out.fileHandleForReading.readDataToEndOfFile()
         p.waitUntilExit()
-        guard p.terminationStatus == 0 else { return nil }
+        guard p.terminationStatus == 0 else { return p.terminationStatus == 44 ? .missing : .unreadable }
         let s = String(decoding: data, as: UTF8.self).trimmingCharacters(in: .whitespacesAndNewlines)
-        return s.isEmpty ? nil : s
+        return s.isEmpty ? .unreadable : .found(s)
+    }
+
+    static func keychainSecret(service: String) -> String? {
+        if case .found(let s) = keychainItem(service: service) { return s }
+        return nil
     }
 
     /// The organization the sign-in belongs to, from Claude Code's `.claude.json`.

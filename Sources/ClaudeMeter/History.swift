@@ -127,8 +127,10 @@ struct WeekValue {
     var elsewhere: Double?
     /// One per local day from the week's first day to the reset's: this Mac's and the cloud's spend.
     var days: [ValueDay] = []
-    /// This Mac's spend by model name ("Opus 5.5"), highest first.
+    /// Spend by model name ("Opus 5.5"), highest first: this Mac's, and (1.4) the cloud sessions' while
+    /// their list is read (`modelsCloud`).
     var models: [Row] = []
+    var modelsCloud = false
 
     var total: Double { mac + (cloud ?? 0) + (elsewhere ?? 0) }
 }

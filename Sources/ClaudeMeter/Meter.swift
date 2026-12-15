@@ -66,6 +66,9 @@ struct Burn: Identifiable {
     /// When the session started ("started 9:41 PM"), else when it last ran ("18m"), set only while
     /// another row shows the same name.
     var tag: String? = nil
+    /// A cloud session (a project thread, claude.ai/code), from the sessions list: its cost rose in the last
+    /// 15 minutes (1.4). The row says "Cloud session" under the name.
+    var cloud = false
 }
 
 /// A session idle long enough to stop burning, whose prompt cache will expire before long.
@@ -147,6 +150,9 @@ struct FableView {
     var cloud = false
     /// The cloud sessions' part of `weekCost`, for the tooltip.
     var weekCloud = 0.0
+    /// The sessions list has stopped answering (`Snapshot.cloudGap`): with no cloud dollars in the week's
+    /// number the line says "This Mac", which is all it then counts.
+    var cloudGap = false
 }
 
 struct Snapshot {
@@ -195,6 +201,11 @@ struct Snapshot {
     /// every number is an estimate. With the probe's last error, if it had one.
     var readingsStoppedSince: Date?
     var probeError: String?
+    /// Claude Code's sign-in (1.4): fine, ending soon, or signed out, and a sign-in started from the button.
+    var signIn = SignInView()
+    /// Cloud sessions is on and was read before, but the sessions list hasn't answered since this time, at
+    /// least half an hour ago (signed out, offline, an error): the dollars since then are this Mac's alone.
+    var cloudGap: Date?
     var menuTitle = "Claude"
     var menuPct: Double = 0
     var level: Level = .normal
@@ -249,6 +260,29 @@ final class Meter: ObservableObject {
     var cloudSpend: [CloudSpend] = []
     /// The list has answered at least once, so the week's cloud part is a number, not unknown.
     var cloudKnown = false
+    /// When the list last answered (`CloudStore.readAt`), for `Snapshot.cloudGap`.
+    var cloudReadAt: Date?
+    /// The sessions list is asked every 5 minutes; this long without an answer and the numbers say so.
+    static let cloudGapAfter: TimeInterval = 1800
+    /// Runs Claude Code's sign-in from the "Sign in again" buttons. The real command is wired only in
+    /// `start` (the running app); the replay sets a stand-in, and a render has none.
+    private(set) lazy var signInRunner: SignInRunner = {
+        let runner = SignInRunner()
+        runner.clock = { [weak self] in self?.clock() ?? Date() }
+        runner.onChange = { [weak self] in self?.recompute() }
+        runner.onSignedIn = { [weak self] in self?.signInFinished() }
+        return runner
+    }()
+    /// What reads the sign-in's dates from the keychain record; swapped where the keychain can't be asked.
+    var signInRead: @Sendable () -> Credentials.Status? = { Credentials.status() }
+    private var signInChecking = false
+    private var signInCheckedAt: Date?
+    /// Until when the keychain is looked at every 15 seconds: a sign-in was just started in Terminal.
+    private var signInWatchUntil: Date?
+    private var signInSavedAt: Date?
+    /// Opens the dropdown on the Usage tab, where the sign-in notice and its button are (set by the app):
+    /// for a click on a sign-in notification, and the menus' "Sign in again…".
+    var showSignIn: (() -> Void)?
     /// What time it is. Only the replay test sets it, to step the meter through the past.
     var clock: () -> Date = Date.init
     /// Where the logs start (`LogIndex.coveredFrom`).
@@ -349,7 +383,9 @@ final class Meter: ObservableObject {
 
     func start() {
         _ = notifier // set as the notification delegate before anything is posted
+        notifier.onSignInClick = { [weak self] in self?.showSignIn?() }
         started = true
+        signInRunner.launch = SignInRunner.claude
         cloud.onChange = { [weak self] in
             self?.takeCloud()
             self?.recompute()
@@ -384,6 +420,7 @@ final class Meter: ObservableObject {
     /// Saves the log index so the next launch starts warm. Behind a first full scan that could
     /// take a while, so quitting (or logging out) waits two seconds at most.
     func shutdown() {
+        signInRunner.cancel() // not left waiting on a browser with no meter to tell
         let index = self.index
         let saved = DispatchSemaphore(value: 0)
         queue.async {
@@ -420,6 +457,8 @@ final class Meter: ObservableObject {
         }
         cloud.tick()
         credits.tick()
+        signInRunner.tick(now: clock())
+        checkSignIn(now: clock())
     }
 
     /// The feed's ledger, or nothing with the setting off.
@@ -427,10 +466,125 @@ final class Meter: ObservableObject {
         guard cloudOn else {
             cloudSpend = []
             cloudKnown = false
+            cloudReadAt = nil
             return
         }
         cloudSpend = cloud.store.ledger.sorted { $0.at < $1.at }
         cloudKnown = cloud.store.readAt != nil
+        cloudReadAt = cloud.store.readAt
+    }
+
+    // MARK: Sign-in (1.4)
+
+    /// The "Sign in again" buttons: runs Claude Code's own sign-in (`SignInRunner`), which opens its page in
+    /// the browser. Nothing happens in a render or the replay unless a stand-in command was set.
+    func signInAgain() { signInRunner.start() }
+
+    func cancelSignIn() { signInRunner.cancel() }
+
+    /// The fallback when the sign-in didn't finish from the button: Terminal, with the command running.
+    /// The keychain is then looked at every 15 seconds for ten minutes, so the new sign-in is seen at once.
+    func signInInTerminal() {
+        guard started else { return }
+        if SignInRunner.openInTerminal() {
+            signInRunner.reset()
+            signInWatchUntil = clock().addingTimeInterval(600)
+        } else {
+            notice = "Couldn't open Terminal. Open it yourself and run \(SignInView.command)."
+        }
+    }
+
+    /// The command said it signed in: read the keychain record again now. What that finds (`takeSignIn`)
+    /// starts the re-reads.
+    private func signInFinished() {
+        guard started else { return }
+        Credentials.forget()
+        checkSignIn(now: clock(), force: true)
+    }
+
+    /// Looks at the keychain record's dates: every 5 minutes, every minute while signed out (so a sign-in
+    /// made in Terminal is noticed), every 15 seconds right after one was started there. Off the main thread:
+    /// it runs `/usr/bin/security`.
+    private func checkSignIn(now: Date, force: Bool = false) {
+        guard started else { return }
+        // One look at a time; a look that hasn't come back in two minutes (the keychain waiting on a prompt)
+        // doesn't hold the next one off for good.
+        if signInChecking, let last = signInCheckedAt, last <= now, now.timeIntervalSince(last) < 120 { return }
+        let watching = signInWatchUntil.map { now < $0 } ?? false
+        let every: TimeInterval = watching ? 15 : snapshot.signIn.phase == .out ? 60 : 300
+        if !force, let last = signInCheckedAt, last <= now, now.timeIntervalSince(last) < every { return }
+        signInCheckedAt = now
+        signInChecking = true
+        let read = signInRead
+        Task {
+            let status = await withCheckedContinuation { c in
+                DispatchQueue.global(qos: .utility).async { c.resume(returning: read()) }
+            }
+            signInChecking = false
+            takeSignIn(status, at: clock())
+        }
+    }
+
+    /// Files what the keychain record says. Nil (the keychain didn't answer) leaves what was known. A sign-in
+    /// that is new (signed in after being signed out, or an end date later than the one held) starts
+    /// everything that needs it reading again. Internal for the replay's synthetic checks.
+    func takeSignIn(_ status: Credentials.Status?, at now: Date) {
+        guard let status else { return }
+        let was = store.state.signIn
+        func out(_ signedIn: Bool, _ ends: Date?) -> Bool { !signedIn || (ends.map { $0 <= now } ?? false) }
+        let wasOut = was.map { out($0.signedIn, $0.ends) } ?? (store.state.probeError.map(Probe.isSignedOut) ?? false)
+        let isOut = out(status.signedIn, status.ends)
+        var record = SignInRecord(signedIn: status.signedIn, ends: status.ends, ended: status.ended, checkedAt: now)
+        if isOut {
+            // Since its own end, when the record still says when that was; else since the meter first saw it gone.
+            record.outSince = status.ends.flatMap { $0 <= now ? $0 : nil } ?? was?.outSince ?? now
+        }
+        store.state.signIn = record
+        let later = was?.ends.flatMap { old in status.ends.map { $0.timeIntervalSince(old) > 3600 } } ?? false
+        if !isOut, wasOut || later { signedInAgain(now) }
+        // Saved when something changed, and at least every 15 minutes so `--status` can say when it last looked.
+        var same = record
+        same.checkedAt = was?.checkedAt ?? now
+        if same != was || signInSavedAt.map({ now.timeIntervalSince($0) >= 900 || now < $0 }) ?? true {
+            signInSavedAt = now
+            store.save()
+        }
+        recompute()
+    }
+
+    /// A new sign-in: forget that the probe said signed out, and read at once what was waiting on it (the
+    /// cloud sessions list, the usage and credits read, the usage report, and a probe if its gate allows one;
+    /// never one that would open a window).
+    private func signedInAgain(_ now: Date) {
+        if let error = store.state.probeError, Probe.isSignedOut(error) {
+            store.state.probeError = nil
+            store.state.probeRetryAt = nil
+        }
+        store.state.signedOutTold = nil
+        probeFailures = 0
+        fableFailures = 0
+        fableRetryAt = nil
+        signInWatchUntil = nil
+        guard started else { return }
+        cloud.pollSoon()
+        cloud.tick()
+        credits.pollPlanSoon()
+        credits.tick()
+        if loaded {
+            refreshFable(force: true, now: now)
+            sync(force: false)
+        }
+    }
+
+    /// The sign-in in words, from the keychain record and the probe's own word. Signed out when the record
+    /// says so or its end has passed, or (the record saying nothing against it) when the probe failed signed
+    /// out. Internal for the replay's synthetic checks.
+    func signInView(_ now: Date) -> SignInView {
+        var v = SignInView.make(record: store.state.signIn,
+                                probeSignedOut: store.state.probeError.map(Probe.isSignedOut) ?? false, now: now)
+        v.run = signInRunner.run
+        v.cloudOn = cloudOn
+        return v
     }
 
     /// Called when the dropdown opens, so it never shows data up to a tick old.
@@ -1087,7 +1241,8 @@ final class Meter: ObservableObject {
         // The cap the meter leans on: the week once the plan has no 5-hour limit.
         s.calibrated = (noFiveHourLimit ? store.state.calibration.capWeek : store.state.calibration.cap5h) != nil
         s.probing = probing
-        if let error = store.state.probeError {
+        // Not a sign-out: that has its own notice on top, with the button that fixes it (1.4).
+        if let error = store.state.probeError, !Probe.isSignedOut(error) {
             let retry = store.state.probeRetryAt.map {
                 $0 > now ? " · retry \(Fmt.when($0))" : " · retries with your next message"
             } ?? ""
@@ -1095,6 +1250,8 @@ final class Meter: ObservableObject {
         }
         s.tapSeen = store.state.tapSeen.flatMap { now.timeIntervalSince($0) < 6 * 3600 ? $0 : nil } // a live feed only (FooterView)
         s.hasReading = store.state.lastExact != nil
+        s.signIn = signInView(now)
+        if cloudKnown, let read = cloudReadAt, now.timeIntervalSince(read) > Self.cloudGapAfter { s.cloudGap = read }
         if loaded {
             s.fiveHour = fiveHour(now)
             if var f = s.fiveHour {
@@ -1109,7 +1266,9 @@ final class Meter: ObservableObject {
             }
             // Signed out, the probe can't measure, so a card with nothing recent behind it (an idle ~0%
             // most of all) would show a guess that reads like a reading. A Dashboard-fed one still shows.
-            if let error = store.state.probeError, Probe.isSignedOut(error) {
+            // Signed out by the keychain record's word too (1.4), not only once a probe has failed: with no
+            // window open no probe runs, and the cards went on showing estimates.
+            if s.signIn.phase == .out {
                 func old(_ w: WindowView, after: TimeInterval) -> Bool {
                     w.asOf.map { now.timeIntervalSince($0) > after } ?? true
                 }
@@ -1122,7 +1281,7 @@ final class Meter: ObservableObject {
             // A runaway keeps its ⚠ row in Burning now for its whole 30 minutes, even once it has gone
             // quiet, so the alert always has a row to point to (and isn't listed as going cold too).
             let flagged = Set(s.runaways.map(\.id))
-            s.burning = burning(recent, flagged: flagged)
+            s.burning = burning(recent, flagged: flagged, cloud: cloudBurning(now))
             s.cooling = cooling(recent, now: now).filter { !flagged.contains($0.id) }
             tagSharedNames(&s, recent, now: now)
             fillToday(&s, now: now)
@@ -1602,11 +1761,39 @@ final class Meter: ObservableObject {
         for i in s.cooling.indices { s.cooling[i].tag = apart(s.cooling[i].id, s.cooling[i].name, s.cooling[i].tag) }
     }
 
-    /// Runaways (`flagged`) first, so the dropdown's four rows always include them; then by spend.
-    private func burning(_ recent: [String: Recent], flagged: Set<String>) -> [Burn] {
+    /// Cloud sessions whose cost rose in the last 15 minutes (1.4), as Burning now rows: a day in project
+    /// threads showed nothing burning while the cloud spent $40. The sessions list is read every 5 minutes
+    /// and each rise is spread over the time since the read before, so a row shows within about 5 minutes of
+    /// the spending and its $/hr is the last 15 minutes' share, as this Mac's rows are. The same $0.50/hr
+    /// floor. Remote Control work run on this Mac isn't here: its transcripts already make a row. None with
+    /// Cloud sessions off (the ledger is empty), and none while the list isn't answering.
+    private func cloudBurning(_ now: Date) -> [Burn] {
+        guard !cloudSpend.isEmpty else { return [] }
+        let from = now.addingTimeInterval(-Self.burnLookback)
+        let cap = noFiveHourLimit ? store.state.calibration.capWeek : store.state.calibration.cap5h
+        var bySession: [String: (cost: Double, title: String, model: String?, at: Date)] = [:]
+        for e in cloudSpend[cloudIndex(atOrAfter: from)...] {
+            let part = e.share(from: from, to: now)
+            guard part > 0 else { continue }
+            var b = bySession[e.session] ?? (0, e.title, e.model, e.at)
+            b.cost += part
+            if e.at >= b.at { b = (b.cost, e.title, e.model ?? b.model, e.at) }
+            bySession[e.session] = b
+        }
+        return bySession.compactMap { session, b in
+            let perHour = b.cost / (Self.burnLookback / 3600)
+            guard perHour >= 0.5 else { return nil }
+            return Burn(id: "cloud:" + session, name: b.title, model: b.model.map(Fmt.model) ?? "",
+                        perHour: perHour, pctPerHour: cap.map { perHour / $0 * 100 }, cloud: true)
+        }
+    }
+
+    /// Runaways (`flagged`) first, so the dropdown's four rows always include them; then by spend. This
+    /// Mac's sessions and the cloud's (`cloudBurning`) in one list.
+    private func burning(_ recent: [String: Recent], flagged: Set<String>, cloud: [Burn] = []) -> [Burn] {
         // %/hr of the 5-hour window, or of the week when there is no 5-hour limit.
         let cap = noFiveHourLimit ? store.state.calibration.capWeek : store.state.calibration.cap5h
-        return recent.compactMap { session, r in
+        let mac: [Burn] = recent.compactMap { session, r in
             guard r.last15 > 0 || flagged.contains(session), let t = r.lastTurn else { return nil }
             let perHour = r.last15 / (Self.burnLookback / 3600)
             guard perHour >= 0.5 || flagged.contains(session) else { return nil }
@@ -1614,7 +1801,7 @@ final class Meter: ObservableObject {
             return Burn(id: session, name: names[session] ?? "…", model: Fmt.model((r.mainTurn ?? t).model),
                         perHour: perHour, pctPerHour: cap.map { perHour / $0 * 100 })
         }
-        .sorted { a, b in
+        return (mac + cloud).sorted { a, b in
             let (fa, fb) = (flagged.contains(a.id), flagged.contains(b.id))
             return fa != fb ? fa : a.perHour > b.perHour
         }
@@ -1751,7 +1938,22 @@ final class Meter: ObservableObject {
             }
         }
         var v = WeekValue(begin: begin, resets: resets, mac: mac)
-        if cloudKnown { v.cloud = cloudCost(from: begin, to: now) }
+        if cloudKnown {
+            v.cloud = cloudCost(from: begin, to: now)
+            // By model counts the cloud sessions too (1.4), each rise under the model the list named when it
+            // was booked, as Today's models do. It counted this Mac alone, so a week of Fable threads read
+            // as a week of whatever ran here. A rise with no model named is in the total, not in this list.
+            v.modelsCloud = true
+            for e in cloudSpend[cloudIndex(atOrAfter: begin)...] {
+                guard let model = e.model, case let part = e.share(from: begin, to: now), part > 0 else { continue }
+                let name = names[model] ?? {
+                    let n = Fmt.model(model)
+                    names[model] = n
+                    return n
+                }()
+                byModel[name, default: 0] += part
+            }
+        }
         // The weekly points left once this Mac and the cloud sessions are counted (`fillWeekShares`), so
         // Other is the estimate less the cloud's exact part, never below 0.
         if let points = s.weekElsewhere, let cap = store.state.calibration.capWeek {
@@ -1787,6 +1989,7 @@ final class Meter: ObservableObject {
         // With the sessions list read, cloud sessions on Fable count too (1.3): most Fable use can be in project
         // threads, and this Mac's alone read "<1% of the week ($2.46)" on a day of Fable threads (Nov 19).
         f.cloud = cloudKnown
+        f.cloudGap = s.cloudGap != nil
         if let w = s.fiveHour, !w.idle, let resets = w.resetsAt {
             let from = Self.countsFrom(resets, span: Self.fiveHours, w.restartedAt)
             let cost = fableSpend(from: from, to: now).cost + cloudFable(from: from, to: now)

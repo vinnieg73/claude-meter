@@ -107,6 +107,7 @@ struct FooterView: View {
                 Button("Send test notification") { meter.testNotification() }
                 Toggle("Shortcut ⌃⌥⌘U", isOn: $meter.hotkeyOn)
                 Button("API credits…") { openCredits() }
+                Button("Sign in again…") { meter.signInAgain() }
                 Divider()
                 Button { openHelp() } label: { Label("Help…", systemImage: "questionmark.circle") }
                 Divider()

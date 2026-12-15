@@ -63,6 +63,19 @@ struct UsageSection: View {
             } else {
                 Text("\(Fmt.pct(logged)) of weekly limit from this Mac")
             }
+        } else if s.cloudGap != nil {
+            // The sessions list isn't answering (1.4): today's total may be missing cloud sessions, and says so
+            // rather than reading as the whole day.
+            let mac = Fmt.dollars(max(0, s.todayCost - s.todayCloud))
+            ViewThatFits(in: .horizontal) {
+                if s.todayCloud >= 0.005 {
+                    Text("\(Fmt.dollars(s.todayCost)) · cloud not read since \(Fmt.when(s.cloudGap ?? Date()))")
+                }
+                Text("\(mac) this Mac · cloud not read")
+                Text("\(mac) · cloud not read")
+            }
+            .help("Cloud sessions haven't been read since \(Fmt.when(s.cloudGap ?? Date())), so today counts this Mac"
+                  + (s.todayCloud >= 0.005 ? " and the cloud sessions up to then (\(Fmt.dollars(s.todayCloud)))." : " alone."))
         } else if s.todayCloud >= 0.005 {
             // Cloud sessions spent today too (1.3): the total is both, split out where it fits. The tokens and
             // the cache are this Mac's alone, so they move to the tooltip.

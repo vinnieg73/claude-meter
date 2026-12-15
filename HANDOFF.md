@@ -1,11 +1,174 @@
 # Claude Meter: handoff
 
-Updated 2026-11-19 (evening, Eastern) by Claude: version 1.3 (build 103) = "Personal burn" below, shipped on Vinnie's
-"commit, tag v1.3, push, install and restart Claude Meter" (Nov 19, 7:58 PM Eastern): committed, tagged v1.3, pushed
-and installed. The next version is 1.4 (build 104).
+Updated 2026-12-14 (9:30 PM Eastern) by Claude: version 1.4 (build 104) = "Cloud use and the sign-in" below,
+shipped on Vinnie's "commit push install and restart claude meter" (Dec 14, 9:13 PM Eastern): committed, pushed to
+main, tagged v1.4 (his sentence doesn't say "tag"; a tag per release is this repo's standing practice), installed
+to ~/Applications/ClaudeMeter.app and restarted in the background. The next version is 1.5 (build 105).
 
-Before that, 2026-11-11: version 1.2 (build 102) = the shared cap warning below, shipped on Vinnie's "commit push
-and ship please" (Nov 11, 2:52 PM Eastern): committed, tagged v1.2, pushed and installed.
+Still his to do, and nobody else's: the first real press of "Sign in again" (see "Not covered by the replay").
+The sign-in made Dec 9 ends between Sun, Jan 3 and Wed, Jan 6, 2027; the meter first says so on Dec 31.
+
+Before that, 2026-11-19 (evening, Eastern): version 1.3 (build 103) = "Personal burn" below, shipped on Vinnie's
+"commit, tag v1.3, push, install and restart Claude Meter" (Nov 19, 7:58 PM Eastern): committed, tagged v1.3, pushed
+and installed.
+
+## Cloud use and the sign-in (2026-12-09; Vinnie: "my claude meter is not reading my usage correctly, please fix that")
+
+His words that day, in order: "I mainly work in projects now which sometimes are only in the cloud or majority of it
+is in the cloud. my claude meter is not reading my usage correctly, please fix that"; after signing in again, "ok i
+did that, now i need to know if that will stay and if i will need to sign in again at some point"; "yes i would like
+for this to be permanently allowed and stayed signed in please"; and, told that can't be done, "im cool with skipping
+it if you add a button into the drop down tool and into the tool itself that i can just click and it runs that
+command to keep authorizing the claude meter".
+
+What the diagnosis found (figures from that evening, Eastern):
+
+- The cause was a sign-out. Claude Code's sign-in ended Nov 24 at Anthropic's time limit (the keychain record was
+  cleared, `loginEnded: time_limit`). The probe, the usage report and the cloud sessions list all use that sign-in,
+  so all three stopped. For 16 days the dropdown showed this Mac's spend as if it were everything (Dec 9: Today
+  $6.30, "Worth $6.30 so far", beside about $41.71 in the cloud that day) with one small "Probe failed" footer
+  line. Eight weekly readings did arrive in those 16 days, as drop-ins from the Dashboard tool.
+- Vinnie ran `claude auth login` at about 9:22 PM. The installed 1.3 recovered by itself within minutes. Its
+  catch-up booked 79 entries, $313.20: $17.20 into that week, $226.25 the week before, $63.28 the week before
+  that, $6.46 older. 70 were sessions first seen then (within a day of their start, $197.40), 1 a first sighting
+  older than a day ($43.01, spread over its life), 8 rises of sessions known before ($72.79, spread evenly over
+  the 16-day gap). Nothing piled onto Dec 9 and no cap moved ($1.1k week, $691 5-hour, as before). Cloud by day:
+  Dec 6 $63.34, Dec 7 $52.08, Dec 8 $47.36, Dec 9 $55.18 by 10 PM.
+- The feed missed nothing: all 712 rows of the four listings were checked one by one against `cloud.json`
+  (`--cloud-check --detail`, new). No cost fall was seen.
+- One real undercount on this Mac's side: advisor calls. A turn that consults a second model carries that call in
+  `usage.iterations[]` (`type: "advisor_message"`, its own `model`), outside the line's totals. 473 calls, $536.99
+  from Oct 7 to Dec 8 were never counted ($6.32 on Dec 8; none yet in the week that began Dec 9).
+- The sign-in made Dec 9 ends Wed Jan 6, 2027 at 8:02 AM Eastern at the latest (`refreshTokenExpiresAt`); Claude
+  Code says a sign-in can end in the three days before that. Nothing the meter may do keeps it alive (below).
+
+Ruled out that day (the coordinator's rules, from Vinnie's answers; keep them): the meter never reads out, stores,
+refreshes or mints the sign-in token; no one-year token (`claude setup-token`) option; nothing built to get around
+the month; no reading the desktop app's or a browser's stored sign-in. And never run the real `claude auth login`
+in a test or a render: it opens his browser and replaces his sign-in.
+
+What changed (1.4):
+
+1. Sign-in awareness (`SignIn.swift`, `Credentials.status()`/`parse` in CloudFeed.swift, `Meter.checkSignIn` /
+   `takeSignIn` / `signInView`). The keychain record is looked at every 5 minutes (every minute while signed out,
+   every 15 seconds for 10 minutes after a sign-in attempt); only `refreshTokenExpiresAt`, `loginEnded` and whether
+   a token is there are kept (`PersistedState.signIn`, a `SignInRecord`). Phases: fine; `soon` from 6 days before
+   the end (3 days before the first day it can end); `anyDay` from 3 days before the end; `out` when the record
+   says signed out, its end has passed, or the probe failed "signed out".
+2. The notice (`SignInNote`), on top of the Usage tab and of History: gray "Sign-in ends between Sun, Jan 3 and
+   Wed, Jan 6", gray "Sign-in can end any day now", red "Claude Code is signed out" with since when, what isn't
+   being read, and `claude auth login`. Red only for that last one.
+3. The "Sign in again" button: on the notice, in the gear and right-click menus ("Sign in again…"), in Help's new
+   "Claude Code's sign-in" section, on History's notice. It runs `claude auth login` as a child process
+   (`Probe.signIn`: no terminal, stdin and stdout to /dev/null, stderr kept for the failure words, exit code
+   decides), found the way the probe finds `claude`. The notice reads "Waiting for you to finish in the browser…"
+   (Cancel kills the command and its children; 5 minutes and it gives up), then "Signed in, ends Jan 6" for 2
+   minutes, or "Sign-in didn't finish: try again" with Try again and Open Terminal (writes
+   `~/Library/Application Support/ClaudeMeter/sign-in.command` and opens it). I chose the child process over
+   opening Terminal first because, read from Claude Code 2.1.321's own code, with no terminal the command opens
+   the browser and waits for the browser's answer on a local port, which needs no typing; Terminal stays as the
+   fallback. `SignInRunner.launch` is set only in `Meter.start()`, so the replay, the renders and `--status` can't
+   start one.
+4. After a sign-in (the record newly signed in, or its end moved later): the probe's "signed out" error and retry
+   wait are cleared, the signed-out alert is re-armed, and the cloud list, usage credits, Fable report and probe
+   are all read at once (`signedInAgain`).
+5. Notifications (`Notifier`, key `signin`): "Claude Code's sign-in ends soon" once at `soon`, "…can end any day
+   now" once at `anyDay`, "Claude Code is signed out" once per sign-out (`signedOutTold`). A click opens the
+   dropdown on the Usage tab. The "exact readings stopped" alert no longer fires while signed out, and the
+   footer's "Probe failed" line no longer repeats a sign-out.
+6. Signed out by the keychain's word, the cards go blind ("Signed out, so no reading") at once; before, only after
+   a probe had failed, and no probe runs with no window open.
+7. Cloud not read (`Snapshot.cloudGap`, `CloudGapLine`): Cloud sessions on and no good read for 30 minutes gives a
+   gray line "Cloud sessions not read since …: dollars since then are this Mac's only.", Today's header "$3.10
+   this Mac · cloud not read", and the Fable line "This Mac" unless cloud dollars are in it.
+8. Cloud sessions in Burning now (`Meter.cloudBurning`, `Burn.cloud`): a session whose ledger share in the last
+   15 minutes is $0.50/hr or more is a row, "Cloud session" under its title, same look. Not in Going cold or
+   the runaways. It lags the list by up to 5 minutes.
+9. History's By model counts cloud spend by model (`WeekValue.modelsCloud`; the label drops "on this Mac").
+10. Advisor calls (`LogIndex.parseTurns`): one more `Turn` per advisor iteration, key `<turn>|advisor<i>`, the
+    advisor's model and price, marked sidechain so it never sets a row's model. `IndexCache.version` 4.
+11. A cloud cost that falls is noted (`CloudStore.falls`, last 50; a line in `--status`). Still nothing booked.
+12. `--status`: "sign-in: ends between …, checked 2m ago". `--cloud-check --detail` (CloudCheck.swift).
+13. `scripts/build.sh` launches with `open -g` (never takes the front). Version 1.4, build 104.
+14. The replay's weekly floor asks no more than half of what could be checked (see Checks).
+15. The replay's growth figure sets aside a weekly check that came up 2 points or more short with under a third of
+    the rise estimated (use neither this Mac's logs nor the sessions list shows), says how many and when, and still
+    FAILs when a third of the checks that moved look that way (`Replay.swift`, Dec 14; see Checks). Test-only:
+    nothing the meter shows or learns changes.
+
+Not changed, on purpose: how a catch-up is booked (first sighting whole over its own life, a rise spread evenly
+over the gap). Dec 9 proved it: $313.20 after 16 days, $17.20 in the week, no pile-up, no cap moved.
+
+With Cloud sessions off: no cloud rows, no cloud-gap wording, By model is this Mac's alone and says so. The sign-in
+notice, the advisor counting and the status line are there either way (the probe needs the sign-in too).
+
+What the first launch after an install will do:
+
+- Re-read every transcript once (the index version changed): a minute or so of "reading the logs".
+- This Mac's dollars for the days the logs cover rise by the advisor calls in them: $6.32 on Dec 8's bar, nothing
+  yet in the week that began Dec 9. No cap is relearned from it; the weekly % doesn't move.
+- Within seconds it reads the keychain record: `--status` gains "sign-in: ends between Sun, Jan 3 and Wed, Jan 6".
+  Nothing shows in the dropdown until Dec 31 (the gray line and the first alert); the second alert is Jan 3.
+- Cloud sessions spending right then appear in Burning now after the first list read.
+
+Checks (Dec 9, about 10:30 PM Eastern): `swift build` clean, the same two warnings as 1.3 and none new
+(Fixtures.swift `DropdownTabs.usage`, Notifier.swift `requestAuthorization`). `scripts/replay.sh` PASS with 188
+synthetic checks (40 new). `scripts/render-all.sh build/renders-1.4`: 73 pictures, all 56 dropdowns 340 pt wide;
+looked at `signedout`, `signinsoon`, `signinwaiting`, `signinfailed`, `signindone`, `cloudburn`, `cloudgap`, `long`,
+History `signedout` and Help's new section. Each new check was seen to FAIL with its fix switched off
+(`build/diag/mutate.py`, sets E to I, six runs): advisor calls uncounted or folded into the turn; no cloud rows; By
+model without cloud; a stopped list not said; the Fable line claiming the cloud through a gap; falls not noted; the
+end read from the wrong date; no ahead-of-time alerts; cards not blind on the keychain's word; the signed-out
+alert repeating; no 5-minute limit; no re-read after a sign-in; the footer repeating a sign-out; a second press
+starting a second sign-in; a late answer taken; Cancel not stopping the command; a past end not signed out; a
+later end not a new sign-in; the alert not re-armed; a long unbroken word from Claude Code's error shown; the
+record's reason word kept as it came.
+
+The replay on the last commit (1.3, copied to a scratch folder) FAILED on the same history: "only 3 weekly accuracy
+checks, need 21". That floor counted days between readings, and 16 signed-out days left five readings days apart.
+It now asks at most half of what could be checked (a check needs a measured reading 15 to 60 minutes earlier).
+
+Dec 14 (9:15 PM Eastern), before shipping: with five more days of readings the replay FAILED on 1.3 and 1.4 alike,
+"weekly estimates grew 0.60× (1.3: 0.62×) what the readings measured (a wrong cap)". Not a wrong cap: that evening
+from 8:20 to 9:11 PM the week went 19% to 28% while this Mac spent $17.40 and the cloud sessions $29.81 (all
+booked; `--cloud-check --detail` found nothing missing). The week as a whole ran $15.70 a point ($122 here, $317
+cloud, 28 points), that hour $5. So about 6 points came from use neither source shows (Anthropic's split had Cowork
+at 17% of the week; what Vinnie ran then is his to say). The replay now sets aside a check that came up 2 points
+or more short with under a third of the rise estimated (2 checks, 7 points, 8:46 and 9:01 PM), says so, and judges
+the cap on the rest: growth 0.95×, ±0.24 typical over 71 checks, PASS. The live cap that night: $1.8k a week.
+Run once more at 9:22 PM on the tree as committed (Replay.swift's last edit came after the run before): PASS, the
+same figures, 3,531 readings over 6.1 days, 188 synthetic checks.
+
+An independent review of the whole diff (a second agent, reading only; there is no advisor tool in these sessions)
+found nothing leaking the token and five things worth fixing, all fixed: Claude Code's error line could have shown a
+long unbroken word (now never); the record's `loginEnded` word was kept as it came (now a short plain word or
+"other"); a keychain look that hung would have blocked every later look (2-minute limit); `--status` could show an
+old "checked" time (saved every 15 minutes now); `--cloud-check --detail` kept a cut-short listing silently (it says
+so). It also asked whether advisor calls are logged as lines of their own too, which would double count: checked on
+642 real calls in 20 transcripts, none are.
+
+Not covered by the replay, and not verified:
+
+- The first real press of Sign in again. By the hard rule nothing ran `claude auth login` here. What is proven is
+  the state logic with a stand-in command; what is not: that the child process opens the browser from a menu bar
+  app, that its exit code and stderr read as expected, and that the keychain record changes within the 10-minute
+  watch. If the first press says "Sign-in didn't finish", Open Terminal is the fallback; then fix `Probe.signIn`.
+- Open Terminal (it opens a Terminal window, so it was not run), and a click on a sign-in notification opening
+  the dropdown (needs the installed app).
+- On Dec 9 the replay's real-data parts judged almost nothing (16 signed-out days). Run again Dec 14 over 6.1 days
+  and 3,524 readings: 71 weekly checks, PASS (see Checks). Openings and gate points stay at 0: no 5-hour limit.
+- Whether advisor spend counts toward the plan's weekly % like the turn's own. It is priced the same way, so I
+  took it as counted. Whether a cloud session's `cost_usd` includes its own advisor calls or subagents: unknown.
+- A real cost fall (none seen) and the real cloud-gap wording (needs the list to stop answering while signed in).
+- Burning now for cloud rows is coarse: the list is read every 5 minutes and a rise is spread from the read
+  before, so a row can show up to 5 minutes late and its $/hr is an average over that stretch.
+
+Unsure, listed for Vinnie (not changed): Opus 4.8 in Pricing.swift has `fast: true` prices I couldn't confirm from
+the pricing page; the `utilization_precise` field in the usage read (finer than the whole-number %) is unused;
+"this week by app" said Cowork 26% that week and no listing shows Cowork sessions, so that part sits in Other.
+
+Suggested, not built (his call): stacking the cloud on each day bar the way History's columns do (from 1.3's
+list); a "sign in again" reminder in the menu bar title itself on the last day.
 
 ## Personal burn (2026-11-19; Vinnie: "doesnt look like its tracking my specific burn anymore")
 
@@ -274,8 +437,10 @@ The weekly cap is the larger of the week's average and `recentWeekCap` (spend ov
 
 ## Next steps
 
-1. 1.3 (build 103) is committed, tagged, pushed and installed. Over its first hours, watch the weekly cap settle
-   ("Not covered by the replay" above). `state.json` holds `capWarning` since 1.2.
+1. 1.4 (build 104) is committed, tagged, pushed and installed (Dec 14). Left from it: Vinnie's first real press of
+   "Sign in again" (before Jan 3; if it says "Sign-in didn't finish", use Open Terminal and fix `Probe.signIn`),
+   and finding what the use is that neither the logs nor the sessions list shows (Dec 14: about 6 of 9 weekly
+   points between 8:20 and 9:11 PM; Cowork is the first suspect). `state.json` holds `capWarning` since 1.2.
    The usage band still has to read it (its own repo; not started here). What is left for him is under "Not changed" above and "Open
    decisions" below. (The first launch of 1.1 read every transcript again once: the log cache's version changed.)
 2. Every Monday 9 AM: the weekly replay check (scheduled task `claude-meter-weekly-replay`) reports PASS or FAIL. Not

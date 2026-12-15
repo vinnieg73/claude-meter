@@ -124,6 +124,21 @@ coordinators (`tags=hearth-overview`); and Today (total, "Cloud: …" rows, mode
 line ("This Mac + cloud: …") count the cloud sessions with this Mac. `--cloud-check` says what a read would book on
 top of `cloud.json`; fixture `cloudtoday`. Done in 1.3. Scope is back to bug elimination.
 
+Exception (2026-12-09, asked for by the user: "I mainly work in projects now which sometimes are only in the cloud or
+majority of it is in the cloud. my claude meter is not reading my usage correctly, please fix that"; told that
+Anthropic ends each Claude Code sign-in after about a month and that the meter can't keep one alive: "im cool with
+skipping it if you add a button into the drop down tool and into the tool itself that i can just click and it runs
+that command to keep authorizing the claude meter"): the meter reads when Claude Code's sign-in ends (the keychain
+record's dates only) and says so in words on top of the Usage tab and History, ahead of time (gray) and when signed
+out (red, the only red), with one notification each; a "Sign in again" button there, in both menus and in Help runs
+`claude auth login` as a child process (`SignIn.swift`, `Probe.signIn`; 5 minutes, Cancel, an Open Terminal
+fallback) and everything is read again after it. Also: cloud sessions as Burning now rows ("Cloud session"), History's
+By model with cloud, "cloud not read" wording when the list stops answering, advisor calls counted
+(`LogIndex.parseTurns`), cost falls noted, a "sign-in:" line in `--status`, `--cloud-check --detail`. Fixtures
+`signinsoon`, `signinanyday`, `signinwaiting`, `signinfailed`, `signindone`, `cloudburn`, `cloudgap`, History
+`signedout`. The meter must never read out, store, refresh or mint the sign-in token, and never be built to get
+around the month (no one-year token): both were ruled out that day. Done in 1.4. Scope is back to bug elimination.
+
 Before calling a fix done, run `./scripts/replay.sh` and confirm PASS. It replays the real history
 log and transcripts through the working tree (read-only) and checks window openings, the probe
 gate, duplicate alerts and accuracy. If a fix guards something the replay doesn't cover, say so.
@@ -166,4 +181,9 @@ word "cap" when the title would be wider ("~99% · cap Wed 10:49 AM" is 163 pt, 
 - Prices come from the live pricing page, not from memory or a cached copy: Fable 5.2 had no row for a week and ran at Fable 5.1's price, and Sonnet 5.5's cache reads were set to $0.20 when the page says $0.10 (Nov 10).
 - A replay FAIL "early resets: the readings show 0, the meter recorded 1" right at the start of the span was a reset from before the span carried in on its first reading (its `restartedAt`), not a meter bug; the replay now counts a restart only against a window the meter already held (Nov 10).
 - "Not tracking my burn" (Nov 19) was two things. The numbers Vinnie looks at (Today, the day bars, the Fable line) counted this Mac alone while nearly all his use had moved to project threads ($3.10 here beside $52 in the cloud that day): when where the work happens moves, check which numbers still only count the old place. And the cloud feed read 50 rows of a list ordered newest-created first, with coordinators in a listing it never asked for: a list read with a `limit` and no paging silently loses its oldest rows once it outgrows the limit, so page it, and check a row's parent ids against what the listings return.
+- "Not reading my usage correctly" (Dec 9) was a sign-out nobody was told about: Claude Code's sign-in ended Nov 24 at Anthropic's month limit, so the probe, the usage report and the cloud list all stopped at once and for 16 days the dropdown showed this Mac's dollars ($6.30 that day) as if they were everything, with one small "Probe failed" line. When every exact source hangs off one thing (the sign-in), losing it has to be the loudest thing the meter says, and every number has to say what it no longer counts. The end date was readable all along (`refreshTokenExpiresAt` in the keychain record). The feed itself was fine: 1.3's catch-up after 16 days booked $313.20 spread over the gap, nothing piled on the day, no cap moved.
+- A transcript line's `usage` totals leave out `iterations[]` entries of `type: "advisor_message"` (a second model consulted mid-turn, with its own `model`): $537 over two months was never counted. When a log format grows a nested list, check whether the totals beside it include it (Dec 9).
+- Never test the Sign in again button with the real command: `claude auth login` opens the browser and replaces the live sign-in. `SignInRunner.launch` is nil everywhere but the running app (`Meter.start`); the replay and renders use a stand-in or none (Dec 9).
+- The replay's weekly floor counted days of span between readings; after a long sign-out a handful of drop-in readings span days and can be checked three times, so it FAILed on 1.3 and 1.4 alike ("only 3 weekly accuracy checks, need 21"). A floor has to follow what could be checked, not the calendar (Dec 9).
+- A replay FAIL "weekly estimates grew 0.60× what the readings measured (a wrong cap)" on Dec 14 was no wrong cap: from 8:30 to 9:00 PM the week rose 7 points beside $2 of spend this Mac and the sessions list could see (the week ran $10 to $23 a point; 10 points that hour for $50). Lay the week out in 3-hour steps (points against visible dollars) before touching the cap: one outlier step is use the meter can't see (Cowork was 17% of that week), and the replay now sets such checks aside and says so. 1.3 failed the same way.
 - "Wrong model colours" (Nov 10: orange Sonnet mascots on threads Vinnie knew as Fable) was the meter being right: a cloud thread on Fable starts a Remote Control session on this Mac with no model, and it takes the Mac's default (Sonnet 5.5). Check `requestedModel` and `message.model` in the session's transcript before blaming the row; `~/.claude/sessions/*.json` records no model.

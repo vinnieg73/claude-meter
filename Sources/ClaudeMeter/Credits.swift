@@ -367,6 +367,9 @@ final class CreditsFeed {
         tick()
     }
 
+    /// The claude.ai usage read at the next tick, not in up to 15 minutes: right after a sign-in (1.4).
+    func pollPlanSoon() { nextPlanPoll = .distantPast }
+
     func tick(now: Date = Date()) {
         tickPlan(now: now)
         guard let anchor, !running, now >= nextPoll else { return }

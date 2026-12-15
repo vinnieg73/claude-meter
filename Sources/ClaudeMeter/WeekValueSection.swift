@@ -112,7 +112,7 @@ struct WeekValueSection: View {
     }
 
     private func models(_ v: WeekValue) -> some View {
-        var text = AttributedString("By model on this Mac: ")
+        var text = AttributedString(v.modelsCloud ? "By model: " : "By model on this Mac: ")
         for (i, m) in v.models.prefix(4).enumerated() {
             if i > 0 { text += AttributedString(" · ") }
             var name = AttributedString(m.id)

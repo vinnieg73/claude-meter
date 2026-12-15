@@ -22,6 +22,22 @@ out before they expire. v0.9.32 had a red dot instead, which read like a notific
 claude.ai extra usage is off, the 5-hour and weekly cards add "Extra usage is off, so you'll stop at this limit" (or
 "Extra usage hit its monthly limit, …" when that's why) from 70%, in gray (red from 90%).
 
+- **Claude Code's sign-in** (1.4): everything exact the meter shows is read with Claude Code's sign-in, and Anthropic
+  ends each sign-in about a month after it was made (Nov 24, 2026: it ended, nothing said so, and for 16 days the
+  dropdown showed this Mac's few dollars as if they were everything). The meter now reads when the sign-in ends
+  (two dates in Claude Code's keychain record, nothing else from it) and says so on top of the Usage tab, in words:
+  gray "Sign-in ends between Sun, Jan 3 and Wed, Jan 6" from 3 days before the first day it can end, gray "Sign-in
+  can end any day now" from that day, and the one red state, "Claude Code is signed out", with since when and what
+  isn't being read. Each has a **Sign in again** button, also in the gear and right-click menus ("Sign in again…"), in
+  Help and on top of History. It runs Claude Code's own `claude auth login`, which opens the sign-in page in your
+  browser; the notice says "Waiting for you to finish in the browser…" (Cancel; it gives up after 5 minutes), then
+  "Signed in, ends Jan 6" or "Sign-in didn't finish: try again" (with **Open Terminal**, which runs the same command
+  in a Terminal window). After a sign-in the meter reads everything again at once. It never reads, keeps or
+  refreshes the sign-in itself, and can't make one last longer: the month is Anthropic's rule. While signed out the
+  footer's "Probe failed" line doesn't repeat it.
+- **Cloud sessions not read** (1.4): with Cloud sessions on and the list unanswered for 30 minutes, a gray line says
+  "Cloud sessions not read since 6:41 PM: dollars since then are this Mac's only.", Today's total says "$3.10 this
+  Mac · cloud not read", and the Fable line says "This Mac" unless cloud dollars are in its number.
 - **5-hour window**: %, reset time, a chart of the window so far with a dashed pace line to
   the reset, and where that pace lands (or when it hits the cap).
 - **No 5-hour limit** (Ultra, from 2026-10-30): Max 20x became Ultra ($200, listed as 10x Pro every week), and a
@@ -86,7 +102,10 @@ claude.ai extra usage is off, the 5-hour and weekly cards add "Extra usage is of
   under a burning name, "· started 12:21 PM" after a cold one), so you can tell they're different sessions.
   The start never changes, so a session keeps its tag as it moves from Burning now to Going cold. One whose
   start is too old for the logs (or that started the same minute as its twin) says when it last ran instead.
-  Hover a row for its whole name and, in Burning now, its model.
+  Hover a row for its whole name and, in Burning now, its model. Since 1.4 a cloud session whose cost rose in the
+  last 15 minutes is a row too, with "Cloud session" under its title: $/hr from what the sessions list added in
+  those 15 minutes (the list is read every 5 minutes, so a cloud row can lag that long), the model the session was
+  last on, never in Going cold or the runaway warning (the list carries no token counts to judge those by).
 - **Going cold**: sessions idle 15+ minutes whose 1-hour prompt cache expires soon, and what
   their next message would cost on top of a warm one once it has (the whole context is
   re-written at 2x input instead of read at the cache price). Priced and timed by the session's own last turn
@@ -155,6 +174,7 @@ once a minute while a 5-hour window is open and fills the time between from the 
 | Source | What | When |
 |---|---|---|
 | `~/.claude/projects/**/*.jsonl` | every Claude Code turn on this Mac: model, tokens, project | continuously (tailed every 10s); `CLAUDE_CONFIG_DIR` is honoured, read from your login shell since apps don't inherit it, and symlinked project folders are followed |
+| advisor calls (1.4) | a turn that asked a second model for advice carries that call inside its `usage.iterations` (`type: "advisor_message"`, its own `model`), outside the turn's totals. Each is counted as a turn of its own at the advisor model's price, as a helper's (it doesn't set a row's model). Before 1.4 they weren't counted: 473 calls, $537 from Oct 7 to Dec 8, 2026 | with the transcripts |
 | probe | Claude Code's `rate_limit_event` (exact) | once a minute while a window is already open, whether or not anything was logged here (use this Mac can't see, like cloud sessions or claude.ai, moves it too); with no window open, only once one opens, from a message here or a window Claude Code's usage report lists (checked every 5 minutes, for use elsewhere), since a probe would open one; **Sync** on demand |
 | usage report | `claude -p /usage`: the weekly Fable limit (exact); the probe's `rate_limit_event` doesn't carry it (it did Sep 25–30, 2026, as `seven_day_fable`) | a local command, so nothing spent and no window opened, and not behind the probe's window gate: every 5 minutes while Fable is in use here or, with a 5-hour limit, no window is known to be open (how a window opened elsewhere is found), every 30 otherwise, when the held reading's week ends, and on **Sync** |
 | statusline tap | Claude Code's own `rate_limits` (exact) | whenever a **terminal** `claude` session redraws its statusline; the desktop app never runs it (Claude Code 2.1.302 still sends `rate_limits` in the statusline input, checked Nov 4), so weeks of silence are normal when you work in the desktop app, and the footer only shows the line while a reading is under 6 hours old (`--status` says when it last spoke) |
@@ -225,10 +245,14 @@ drawn or written exits 1, and a mistyped command exits 2.
 
 `~/Applications/ClaudeMeter.app/Contents/MacOS/ClaudeMeter --status` prints how the app is
 set up (open at login, notification permission, CLI found) and what it last knew (last exact
-reading, the cap warning shared in `state.json`, the cloud sessions list's state and last read, the
+reading, when Claude Code's sign-in ends ("sign-in: ends between Sun, Jan 3 and Wed, Jan 6, checked 2m ago", 1.4),
+the cap warning shared in `state.json`, the cloud sessions list's state and last read, the
 week's and today's cloud spend, calibrated caps, accuracy). `ClaudeMeter --cloud-check` reads the sessions list once and prints the row count,
 each listing's rows and pages, the week's cloud spend, what the read would book on top of `cloud.json` (new
 entries, how much of it into this week and today) and the state, writing nothing (exit 0 when the list answered).
+`--cloud-check --detail` (1.4) prints the list session by session beside what `cloud.json` holds for each, so a
+session that is missing or booked low shows; `--query "tags=x"` reads one more listing of your own, and a
+`session_…` id prints that row whole. GET only, nothing written.
 
 `swift scripts/make-icon.swift [previewDir]` redraws `Resources/AppIcon.icns` (and, given a folder,
 writes a 1024px PNG and a contact sheet of every size there).
@@ -286,7 +310,15 @@ on a failure. It checks:
    out, and not for a cap two hours out or a week nothing has measured lately; a Fable reading at 96% alerts 80 and
    95 once, and nothing after its week lapsed or on a plan with no Fable limit; a Fable session whose newest turn is
    a Haiku subagent's stays Fable in Burning now (its $/hr counting the subagent) and in Going cold; and the API
-   credits pace divides by the days the report reaches back.
+   credits pace divides by the days the report reaches back. Since 1.4 (Dec 9): a cloud session whose cost rose in
+   the last 15 minutes is a Burning now row at the right $/hr and one that rose two hours ago isn't; History's By
+   model counts cloud spend by model; a sessions list unread for three hours is said and one read ten minutes ago
+   isn't; a cost that fell is noted and books nothing; a logged line with an advisor call gives two turns, the
+   advisor's at its own model's price; and Claude Code's sign-in: its end read from a made-up keychain record, the
+   notice and one alert each at 5 days, 2 days and past the end, cards blind once the record says signed out, and
+   the Sign in again button with a stand-in for the command (one press starts it once, Cancel stops it, 5 minutes
+   gives up, a late answer is ignored, a new sign-in clears the signed-out state). The replay's meter has no real
+   command to run, and a check says so.
 
 The cloud sessions' spend comes from `cloud.json`'s ledger as the running app left it (read only), fed in
 as a feed running all along would have booked it: each entry whole once its time has passed, before that
@@ -297,6 +329,15 @@ checks on a meter that was fine. With no `cloud.json` (the setting always off) i
 It also fails when it ran too little to mean anything (fewer than 6 openings, 15 gate points or
 30 accuracy checks, each scaled down when the readings span under 3 days, but never below one). The weekly floor is lower the less of the week the logs cover: they reach back
 8 days, so just after a weekly reset there is little or nothing to check, and that isn't a failure.
+Nor (1.4) are readings too far apart to check: a check needs a measured reading 15 to 60 minutes before it, so
+after days signed out the floor is at most half of what could be checked (Dec 9, 2026: 3 checks from 5 readings
+in 3 days failed a floor of 21 on 1.3 and 1.4 alike). And the growth figure (how much the estimates grew over what
+the readings measured; a wrong cap shows there) sets aside a check that came up 2 points or more short with under a
+third of the rise estimated: that is use neither this Mac's logs nor the sessions list can see (Cowork, chat, another
+computer), which no cap could have estimated. The report says how many and when. If a third of the checks that moved
+look that way it is the cap after all, and nothing is set aside. (Dec 14, 2026: the week rose 9 points between
+8:20 and 9:11 PM beside spend worth about 3 of them, so about 6 came from use neither source shows; 2 checks,
+7 points, were set aside, and without that rule 1.3 and 1.4 alike failed "grew 0.60×" on a cap that was right.)
 It's the full 30 once the week's readings span half a week, scaled down below that, and with under
 a day's worth it asks for none (and judges no fewer than 8 checks). The openings floor was 8 until
 v0.9.27: with cloud and phone use, 7 of the 8 days' 16 windows on Oct 25 were opened away from this
@@ -478,7 +519,9 @@ ledger of the spend each read saw (14 days):
   over its life from `created_at`, so a launch mid-week doesn't pile old spend onto today, and a
   session already running before the week began counts only its share since.
 - After that each rise is booked at the `updated_at` that carried it (or the read's time if that
-  didn't move), spread from the read before. A cost that fell is the new base; nothing is booked.
+  didn't move), spread from the read before. A cost that fell is the new base; nothing is booked, and
+  (1.4) the fall is noted in `cloud.json` (`falls`: when, session, both figures; the last 50) and counted in
+  `--status`. None had been seen by Dec 9, 2026.
   A session that went unread for weeks (past the first 50 rows, before 1.3) and is listed again is
   booked the same way: only what it added since, spread evenly over the gap, so a week takes its
   share of the gap and no more. When in that gap it was really spent, the list doesn't say.
@@ -489,7 +532,11 @@ ledger of the spend each read saw (14 days):
   same work the transcripts already price: they go to a separate `rcChild` ledger that is shown nowhere
   (rc-child rows carry no cost today anyway).
 - Signed out: the state says `signed_out`, nothing changes, and the next read tries again. A 429 waits
-  15 minutes. A network error or an answer that won't parse keeps the store as it was.
+  15 minutes. A network error or an answer that won't parse keeps the store as it was. What a signed-out
+  stretch missed is booked by the first read after it, the same way: a session first seen then, whole over its
+  own life; one known before, its rise spread evenly over the gap. So nothing piles onto the day you sign in
+  again and no cap is learned from the catch-up (Dec 9, 2026, after 16 days: $313.20 booked, $17.20 of it in that
+  week).
 
 Right-click → **Cloud sessions** turns it off (on by default); off, the numbers are as before
 v0.9.26 and the in-memory token is dropped. (The Credits tab's usage-credits read is separate: it still reads the
@@ -529,5 +576,8 @@ pace puts the 5-hour cap 30 minutes out, once per window; with no 5-hour limit, 
 week ("Claude weekly cap in ~20m"). Also once when exact readings stop: Claude Code in use (a message in the last 15 minutes)
 but no exact reading for an hour, when they normally come about once a minute. That usually means
 a Claude Code update changed what the probe or statusline reads, or a sign-out; the alert quotes
-the probe's last error. A new reading re-arms it. **Send test notification** (gear or right-click menu) checks they get through; if macOS
+the probe's last error (not while signed out: the sign-in alert says that). A new reading re-arms it. For Claude
+Code's sign-in (1.4), once each: "Claude Code's sign-in ends soon" 3 days before the first day it can end, "…can
+end any day now" on that day, and "Claude Code is signed out" when it has ended; a click on one opens the dropdown,
+where the Sign in again button is. **Send test notification** (gear or right-click menu) checks they get through; if macOS
 is blocking them it opens the Notifications settings pane.

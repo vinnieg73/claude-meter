@@ -293,9 +293,11 @@ final class LogIndex: @unchecked Sendable {
                 lineStart = newline + 1
                 if line.range(of: Self.usageMarker) != nil, line.range(of: Self.assistantMarker) != nil {
                     autoreleasepool {
-                        if let turn = parseTurn(Data(line), sidechain: helper)
-                            ?? Self.tail(of: line).flatMap({ parseTurn($0, sidechain: helper) }),
-                           turn.at >= cutoff, keep(turn) { changed = true }
+                        let found = parseTurns(Data(line), sidechain: helper)
+                            ?? Self.tail(of: line).flatMap { parseTurns($0, sidechain: helper) }
+                        for turn in found ?? [] where turn.at >= cutoff {
+                            if keep(turn) { changed = true }
+                        }
                     }
                 } else if line.count < 4096,
                           line.range(of: Self.titleMarker) != nil || line.range(of: Self.agentMarker) != nil {
@@ -331,10 +333,31 @@ final class LogIndex: @unchecked Sendable {
         return true
     }
 
-    /// `sidechain`: the file is a subagent's (`<session>/subagents/…`), whatever its lines say.
-    private func parseTurn(_ line: Data, sidechain: Bool) -> Turn? {
+    /// The line's turn, and one more for each advisor call inside it (1.4). An advisor call is a second model
+    /// (Opus, say) consulted mid-turn: Claude Code logs it as an iteration of type `advisor_message` with its
+    /// own model, outside the line's totals, and Anthropic bills it at that model's rates. They were never
+    /// counted: 473 calls, $537, between Oct 7 and Dec 8, 2026. Each is a turn of its own under the same
+    /// session, marked as a helper's so the row keeps its own model. Nil when the line isn't a turn.
+    /// Internal for the replay's synthetic checks.
+    func parseTurns(_ line: Data, sidechain: Bool) -> [Turn]? {
         guard let entry = try? decoder.decode(LogLine.self, from: line),
-              entry.type == "assistant",
+              let main = parseTurn(entry, sidechain: sidechain) else { return nil }
+        var turns = [main]
+        for (i, part) in (entry.message?.usage?.iterations ?? []).enumerated() where part.isAdvisor {
+            guard let model = part.model, !part.isEmpty else { continue }
+            let write1h = part.cache_creation?.ephemeral_1h_input_tokens ?? 0
+            let write5m = part.cache_creation?.ephemeral_5m_input_tokens ?? max(0, (part.cache_creation_input_tokens ?? 0) - write1h)
+            turns.append(Turn(key: main.key + "|advisor\(i)", at: main.at, project: main.project, model: model, session: main.session,
+                              input: part.input_tokens ?? 0, output: part.output_tokens ?? 0,
+                              cacheRead: part.cache_read_input_tokens ?? 0, write5m: write5m, write1h: write1h,
+                              fast: part.speed == "fast", sidechain: true))
+        }
+        return turns
+    }
+
+    /// `sidechain`: the file is a subagent's (`<session>/subagents/…`), whatever its lines say.
+    private func parseTurn(_ entry: LogLine, sidechain: Bool) -> Turn? {
+        guard entry.type == "assistant",
               let message = entry.message, var usage = message.usage,
               let model = message.model, model != "<synthetic>",
               let stamp = entry.timestamp,
@@ -343,8 +366,9 @@ final class LogIndex: @unchecked Sendable {
         // The real now, not `clock()`: the replay's clock stops at its newest reading, and turns logged
         // after it keep their own times.
         let at = min(stamped, Date())
-        // Some versions logged the counts only per iteration, leaving the totals at zero.
-        if usage.isEmpty, let iterations = usage.iterations, !iterations.isEmpty {
+        // Some versions logged the counts only per iteration, leaving the totals at zero. The session's own
+        // iterations only: an advisor's is another model's, counted as its own turn (`parseTurns`).
+        if usage.isEmpty, let iterations = usage.iterations?.filter({ !$0.isAdvisor }), !iterations.isEmpty {
             usage = iterations.reduce(into: LogLine.Usage()) { $0.add($1) }
         }
 
@@ -407,7 +431,8 @@ final class LogIndex: @unchecked Sendable {
     private struct IndexCache: Codable {
         /// 2: turns keep their largest copy; files are tracked by inode.
         /// 3: turns say whether a subagent wrote them (`Turn.sidechain`); an older cache can't, so it is read again.
-        static let version = 3
+        /// 4: advisor calls are turns too (`parseTurns`); an older cache has none of them.
+        static let version = 4
         var version = IndexCache.version
         var marks: [String: Mark]
         var turns: [Turn]
@@ -475,6 +500,12 @@ private struct LogLine: Decodable {
         var cache_creation: CacheCreation?
         var speed: String?
         var iterations: [Usage]?
+        /// On an iteration: "message" for the session's own loop, "advisor_message" for an advisor call,
+        /// which also names the model that answered it.
+        var type: String?
+        var model: String?
+
+        var isAdvisor: Bool { type == "advisor_message" }
 
         var isEmpty: Bool {
             (input_tokens ?? 0) + (output_tokens ?? 0) + (cache_read_input_tokens ?? 0)
