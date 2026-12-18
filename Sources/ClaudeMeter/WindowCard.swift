@@ -44,12 +44,8 @@ struct WindowCard: View {
             } else if w.idle || w.resetsAt != nil || status != nil { resetLine }
 
             if !w.blind, w.projection != nil || w.budget != nil {
-                VStack(alignment: .leading, spacing: 0) {
-                    if let p = w.projection { metaLine(p, warn: w.projectionWarn) }
-                    if let b = w.budget { metaLine(b, warn: w.budgetWarn) }
-                }
-                .font(Theme.meta)
-                .monospacedDigit()
+                MetaLines(lines: [w.projection.map { MetaLine($0, warn: w.projectionWarn) },
+                                  w.budget.map { MetaLine($0, warn: w.budgetWarn) }].compactMap { $0 })
             }
         }
     }
@@ -129,14 +125,118 @@ struct WindowCard: View {
     @ViewBuilder private var chip: some View {
         if let status { Chip(text: status).fixedSize().help(tooltip) }
     }
+}
 
-    /// A projection or budget line: secondary, or primary and a touch heavier when warned (no colour: grayscale first).
-    @ViewBuilder private func metaLine(_ text: String, warn: Bool) -> some View {
-        if warn {
-            Text(text).fontWeight(.medium).foregroundStyle(Color.primary)
+/// One pace, budget or share line, cut into a quiet label, its headline value, and the rest:
+/// "7-day pace: ~25% at reset · today's: ~70%" is "7-day pace", "~25% at reset", " · today's: ~70%";
+/// "Budget ~14%/day to the reset · 7-day average 3.0%/day" is "Budget", "~14%/day to the reset", " · 7-day
+/// average 3.0%/day". A line in neither shape ("Measuring pace…", "At the cap until 9:46 PM": a clock's colon
+/// has no space after it) is all value. The words are Meter's, unchanged; only their weight differs.
+struct MetaLine {
+    var text: String
+    var label: String?
+    var lead: String
+    var rest = ""
+    /// A status rather than a figure ("Measuring pace…"): no label was found, so it stays gray unless warned.
+    var plain = false
+    /// Using more than the pace or budget allows: the value all in primary, its headline a touch heavier. The label
+    /// stays quiet, so the column still reads as one.
+    var warn = false
+
+    init(_ text: String, warn: Bool = false) {
+        self.text = text
+        self.warn = warn
+        var body = Substring(text)
+        if text.hasPrefix("Budget ") {
+            label = "Budget"
+            body = body.dropFirst("Budget ".count)
+        } else if let colon = text.range(of: ": ") {
+            label = String(text[..<colon.lowerBound])
+            body = text[colon.upperBound...]
         } else {
-            Text(text).foregroundStyle(Color.secondary)
+            plain = true
         }
+        if let dot = body.range(of: " · ") {
+            lead = String(body[..<dot.lowerBound])
+            rest = String(body[dot.lowerBound...])
+        } else {
+            lead = String(body)
+        }
+    }
+
+    /// Each figure on a row of its own, the label on the first: two facts side by side, not a headline and its
+    /// context (the Fable card's line). Only a part that starts with a share ("~21% of the week", "<1% of …") gets
+    /// a row; any other part stays with the one before it ("$6.20 · 12.3M tok this week").
+    static func stacked(_ text: String) -> [MetaLine] {
+        let first = MetaLine(text)
+        var parts = [first.lead]
+        for part in first.rest.components(separatedBy: " · ") where !part.isEmpty {
+            if part.hasPrefix("~") || part.hasPrefix("<") { parts.append(part) } else { parts[parts.count - 1] += " · " + part }
+        }
+        return parts.enumerated().map { i, part in
+            var line = MetaLine(part)
+            line.text = i == 0 ? text : ""
+            line.label = i == 0 ? first.label : nil
+            line.lead = part
+            line.rest = ""
+            line.plain = false
+            return line
+        }
+    }
+}
+
+/// A card's meta lines (1.5): the labels in a quiet column, the values in primary beside them, so the pace
+/// and the budget scan as two figures rather than two gray sentences. Where a value won't fit beside its
+/// column on one line, each line reads as one wrapping sentence instead, as before, in the same weights.
+struct MetaLines: View {
+    let lines: [MetaLine]
+
+    var body: some View {
+        Group {
+            // Nothing to put in the column ("Measuring pace…" alone): no column, so the line starts where the
+            // reset line above it does.
+            if lines.allSatisfy({ $0.label == nil }) {
+                VStack(alignment: .leading, spacing: 1) {
+                    ForEach(lines.indices, id: \.self) { i in value(lines[i]) }
+                }
+                .fixedSize(horizontal: false, vertical: true)
+            } else {
+                columns
+            }
+        }
+        .font(Theme.meta)
+        .monospacedDigit()
+        .accessibilityElement(children: .ignore)
+        .accessibilityLabel(lines.map(\.text).filter { !$0.isEmpty }.joined(separator: ". "))
+    }
+
+    private var columns: some View {
+        ViewThatFits(in: .horizontal) {
+            Grid(alignment: .leadingFirstTextBaseline, horizontalSpacing: 6, verticalSpacing: 1) {
+                ForEach(lines.indices, id: \.self) { i in
+                    GridRow {
+                        label(lines[i])
+                        value(lines[i]).lineLimit(1)
+                    }
+                }
+            }
+            VStack(alignment: .leading, spacing: 1) {
+                ForEach(lines.indices, id: \.self) { i in
+                    label(lines[i], trailing: lines[i].label == nil ? "" : " ") + value(lines[i])
+                }
+            }
+            .fixedSize(horizontal: false, vertical: true)
+        }
+    }
+
+    private func label(_ line: MetaLine, trailing: String = "") -> Text {
+        Text((line.label ?? "") + trailing).foregroundColor(.secondary)
+    }
+
+    private func value(_ line: MetaLine) -> Text {
+        Text(line.lead).fontWeight(line.warn ? .medium : .regular)
+            .foregroundColor(line.plain && !line.warn ? .secondary : .primary)
+            + Text(line.rest).foregroundColor(line.warn ? .primary : .secondary)
     }
 }
 

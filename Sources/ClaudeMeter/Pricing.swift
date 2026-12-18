@@ -28,7 +28,8 @@ enum Pricing {
         ("claude-mythos-5", Price(input: 10, output: 50, cacheRead: 1.0)),
         ("claude-opus-5-5", Price(input: 4, output: 20, cacheRead: 0.20, fast: true)),
         ("claude-opus-5", Price(input: 5, output: 25, cacheRead: 0.50, fast: true)),
-        ("claude-opus-4-8", Price(input: 5, output: 25, cacheRead: 0.50, fast: true)),
+        // No fast mode: the pricing and fast mode pages list it for Fable 5.2, Mythos 5.2, Opus 5.5 and Opus 5 only (Dec 17).
+        ("claude-opus-4-8", Price(input: 5, output: 25, cacheRead: 0.50)),
         ("claude-opus-4-7", Price(input: 5, output: 25, cacheRead: 0.50)),
         ("claude-opus-4-6", Price(input: 5, output: 25, cacheRead: 0.50)),
         ("claude-opus-4-5", Price(input: 5, output: 25, cacheRead: 0.50)),

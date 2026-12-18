@@ -277,7 +277,7 @@ enum ConsoleCredits {
         guard let a = loadAnchor() else { return ["api credits: not set"] }
         var line = "api credits: \(ConsoleCredits.money(a.left)) typed in \(Fmt.when(a.setAt))"
         if let g = a.granted { line += " of \(ConsoleCredits.money(g))" }
-        if let e = a.expires { line += ", expires \(day.string(from: e))" }
+        if let e = a.expires { line += ", expires \(Fmt.monthDay(e))" }
         guard let r = loadRead(), r.anchorAt == a.setAt else { return [line, "api credits read: none yet"] }
         let age = Int(max(0, now.timeIntervalSince(r.triedAt)) / 60)
         var read = "api credits read: \(r.state), tried \(age)m ago"
@@ -331,14 +331,6 @@ enum ConsoleCredits {
         f.locale = Locale(identifier: "en_US")
         return f.string(from: NSNumber(value: v)) ?? String(format: "$%.2f", v)
     }
-
-    static let day: DateFormatter = {
-        let f = DateFormatter()
-        f.locale = .autoupdatingCurrent
-        f.timeZone = .autoupdatingCurrent
-        f.setLocalizedDateFormatFromTemplate("MMMd")
-        return f
-    }()
 }
 
 /// Reads the cost report while a balance is set: soon after launch or a new balance, then every 15 minutes.
@@ -370,9 +362,15 @@ final class CreditsFeed {
     /// The claude.ai usage read at the next tick, not in up to 15 minutes: right after a sign-in (1.4).
     func pollPlanSoon() { nextPlanPoll = .distantPast }
 
+    /// Due, or due further ahead than any wait set here: set under a clock that has since been put back, which
+    /// would otherwise stop the reads for as long as it went back.
+    private static func due(_ next: Date, _ now: Date) -> Bool {
+        now >= next || next.timeIntervalSince(now) > pollSeconds + 60
+    }
+
     func tick(now: Date = Date()) {
         tickPlan(now: now)
-        guard let anchor, !running, now >= nextPoll else { return }
+        guard let anchor, !running, Self.due(nextPoll, now) else { return }
         running = true
         Task { [weak self] in
             let result = await ConsoleCredits.read(anchor: anchor, now: now)
@@ -381,7 +379,7 @@ final class CreditsFeed {
     }
 
     private func tickPlan(now: Date) {
-        guard !planRunning, now >= nextPlanPoll else { return }
+        guard !planRunning, Self.due(nextPlanPoll, now) else { return }
         planRunning = true
         Task { [weak self] in
             let r = await PlanCredits.read(now: now)
@@ -445,7 +443,7 @@ struct CreditsCard: View {
                 }
             }
             if c.expired {
-                Text("Expired \(c.expires.map { ConsoleCredits.day.string(from: $0) } ?? "")")
+                Text("Expired \(c.expires.map { Fmt.monthDay($0) } ?? "")")
                     .font(Theme.heroUnit).foregroundStyle(.secondary)
                 Text("Type in your new balance from the Console.").font(Theme.row).foregroundStyle(.secondary)
             } else {
@@ -463,7 +461,7 @@ struct CreditsCard: View {
                 }
                 VStack(alignment: .leading, spacing: 2) {
                     if c.live, let s = c.spent {
-                        Text("Spent \(ConsoleCredits.money(s)) since \(ConsoleCredits.day.string(from: c.setAt))"
+                        Text("Spent \(ConsoleCredits.money(s)) since \(Fmt.monthDay(c.setAt))"
                              + (c.perDay.map { " · \(ConsoleCredits.money($0))/day this week" } ?? ""))
                     } else {
                         Text("Typed in \(Fmt.when(c.setAt)). Spend since isn't counted.")
@@ -488,7 +486,7 @@ struct CreditsCard: View {
             Spacer(minLength: 4)
             // On the hero's line, so the card stays a line shorter in a tall dropdown.
             if let e = c.expires {
-                Text("expires \(ConsoleCredits.day.string(from: e)) · \(daysLeft(e))")
+                Text("expires \(Fmt.monthDay(e)) · \(daysLeft(e))")
                     .font(Theme.meta).foregroundStyle(.secondary).lineLimit(1).fixedSize()
             }
         }
@@ -512,20 +510,20 @@ struct CreditsCard: View {
 
     private var footerText: (words: String, alarm: Bool)? {
         if let p = c.problem { return (p, false) }
-        if c.left <= 0 { return ("Used up. API calls on this key will fail until more credits land.", true) }
+        if c.left <= 0 { return ("Used up. API calls will fail until you add more credits.", true) }
         guard c.live else { return ("Add a Console key to count spend as it happens. See Help.", false) }
         guard let out = c.runsOut else { return c.perDay == nil ? nil : ("No spend this week.", false) }
         if let lapse = c.lapses {
             if out < lapse {
                 let early = Calendar.current.dateComponents([.day], from: Calendar.current.startOfDay(for: out),
                                                             to: Calendar.current.startOfDay(for: lapse)).day ?? 0
-                return ("Runs out about \(ConsoleCredits.day.string(from: out))"
+                return ("Runs out about \(Fmt.monthDay(out))"
                         + (early > 1 ? ", \(early - 1) days before it expires." : ", just before it expires."), true)
             }
             let leftAtLapse = c.left - (c.perDay ?? 0) * lapse.timeIntervalSince(c.readAt ?? Date()) / 86400
             return ("At this pace, about \(Fmt.dollars(max(0, leftAtLapse).rounded())) is still left when it expires.", false)
         }
-        return ("Lasts until about \(ConsoleCredits.day.string(from: out)) at this pace.", false)
+        return ("Lasts until about \(Fmt.monthDay(out)) at this pace.", false)
     }
 
     private func daysLeft(_ expires: Date) -> String {

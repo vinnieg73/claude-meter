@@ -3,15 +3,17 @@ import Foundation
 /// Runs one tiny headless Claude Code turn (Haiku, no tools, a one-line system prompt, no saved
 /// session, none of your settings or hooks) and reads the plan limits Claude Code reports
 /// alongside it. About $0.001 of usage. Claude Code owns its login; the probe never reads it (only the
-/// cloud sessions list does, read only and held in memory: `CloudFeed.swift`).
+/// cloud sessions list and the usage credits read use it, held in memory: `CloudFeed.swift`, `Credits.swift`).
 enum Probe {
     enum Outcome {
         case reading(ExactReading)
         case failed(String)
     }
 
+    // A failure's own words: saved in `state.json` (`probeError`), printed by `--status` and matched below, so
+    // they stay as they are. What the dropdown says instead is `plain` (1.5).
     private static let signedOut = "Claude Code is signed out; run claude /login"
-    private static let notFound = "Claude Code CLI not found"
+    static let notFound = "Claude Code CLI not found" // internal for the renders' fixtures and the replay
     private static let couldntStart = "couldn't start Claude Code"
 
     /// A failure that waiting won't fix: nothing is signed in, or there is no CLI to run. Anything
@@ -22,6 +24,31 @@ enum Probe {
 
     /// The one failure that leaves the meter blind for certain: no probe answers until you log in.
     static func isSignedOut(_ reason: String) -> Bool { reason == signedOut }
+
+    /// A failure in plain words, for the footer and the stalled-readings alert: what happened and, where there
+    /// is something to do, what. Display only. A sign-out never comes here: it has its own notice on top of the
+    /// dropdown, and its own alert. `lead` goes before Claude Code's own words; the alert, which has just said
+    /// there is no exact reading, passes none.
+    static func plain(_ reason: String, lead: String = "No exact reading. ") -> String {
+        switch reason {
+        case notFound: "Claude Code wasn't found on this Mac. Install it, then press Sync."
+        case couldntStart: "Claude Code is on this Mac but wouldn't start. Check that it runs in Terminal, then press Sync."
+        case noAnswer: "Claude Code didn't answer within a minute. This Mac may be offline."
+        case silent: "Claude Code answered without your plan's limits. Check that it's signed in to your Claude plan."
+        // Whatever Claude Code itself said (an error's first 80 characters, or its last line).
+        default: "\(lead)Claude Code said: \(reason)"
+        }
+    }
+
+    /// Why no reading can come until you do something, for the card that waits for one: Claude Code is
+    /// missing or won't start. Nil for a failure that the next try may get past (offline, a slow answer).
+    static func blocked(_ reason: String) -> String? {
+        switch reason {
+        case notFound: "Claude Code wasn't found, so none can be taken."
+        case couldntStart: "Claude Code wouldn't start, so none can be taken."
+        default: nil
+        }
+    }
 
     static func run() async -> Outcome {
         await withCheckedContinuation { continuation in
@@ -142,7 +169,7 @@ enum Probe {
         }
     }
 
-    private static let noAnswer = "Claude Code didn't answer within a minute (offline?)"
+    static let noAnswer = "Claude Code didn't answer within a minute (offline?)" // internal for the renders' fixtures
 
     /// The last non-blank line claude wrote to stderr, cut to 100 characters.
     private static func lastLine(of errors: Data) -> String? {
@@ -158,10 +185,8 @@ enum Probe {
         /// What the line's parentheses hold ("all models", "Fable", "Sonnet only"), or its first word ("session").
         let name: String
         let pct: Double
-        /// The reset, when its text could be read; the text as printed either way, so two limits that
-        /// reset together can be told to.
+        /// The reset, when its text could be read.
         let resetsAt: Date?
-        let resetText: String?
         /// "session" or "week": the line's first word, whatever its parentheses say.
         let kind: String
     }
@@ -231,7 +256,7 @@ enum Probe {
             guard let kind = group(1), let pct = group(3).flatMap(Double.init) else { return nil }
             let reset = group(4)
             return UsageLimit(name: group(2) ?? kind, pct: pct,
-                              resetsAt: reset.flatMap { parseReset($0, now: now) }, resetText: reset, kind: kind)
+                              resetsAt: reset.flatMap { parseReset($0, now: now) }, kind: kind)
         }
     }
 

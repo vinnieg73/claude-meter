@@ -64,7 +64,7 @@ struct PopoverView: View {
                     ExtraOffLine(w: w, credits: s.planCredits)
                 }
             } else if !s.noFiveHourLimit {
-                Module { NoWindowNote(hasReading: s.hasReading) }
+                Module { NoWindowNote(hasReading: s.hasReading, blocked: s.probeBlocked) }
             }
             if let w = s.weekly {
                 Module {
@@ -81,9 +81,8 @@ struct PopoverView: View {
             if let f = s.fable {
                 Module { FableCard(f: f) }
             }
-            if !s.burning.isEmpty || !s.cooling.isEmpty {
-                Module { SessionsSection(s: s) }
-            }
+            // Always there once the logs are read: the burn-rate dial is its header (1.5).
+            Module { SessionsSection(s: s) }
             Module { UsageSection(s: s) }
         }
         }
@@ -120,7 +119,8 @@ private struct PopoverHeader: View {
                 .accessibilityLabel(ringLabel)
                 .accessibilityHidden(s.fiveHour == nil && !s.noFiveHourLimit)
             Text("Claude usage")
-                .font(.system(size: 13, weight: .semibold))
+                .font(Theme.heading)
+                .fixedSize()
                 .accessibilityAddTraits(.isHeader)
             Spacer(minLength: 8)
             if !s.burning.isEmpty {
@@ -233,7 +233,7 @@ struct DropdownTabs: View {
         if c.expired { return Detail(text: "expired") }
         if c.alarm {
             if c.left <= 0 { return Detail(text: "used up", alarm: true) }
-            if let out = c.runsOut { return Detail(text: "out \(ConsoleCredits.day.string(from: out))", alarm: true) }
+            if let out = c.runsOut { return Detail(text: "out \(Fmt.monthDay(out))", alarm: true) }
         }
         return Detail(text: String(format: "$%.0f left", max(0, c.left.rounded(.down))))
     }
@@ -253,9 +253,11 @@ struct DropdownTabs: View {
             HStack(spacing: 0) {
                 Text(title)
                 if let detail {
+                    // Red while a card on that tab is (the credits run out before they expire, or are used up),
+                    // whichever tab is open. 1.4 set `alarm` and never read it, so the label stayed gray.
                     Text(" · \(detail.text)")
                         .monospacedDigit()
-                        .foregroundStyle(on ? Color.primary : Color.secondary)
+                        .foregroundStyle(detail.alarm ? Theme.color(.critical) : on ? Color.primary : Color.secondary)
                 }
             }
             .lineLimit(1)
@@ -379,9 +381,13 @@ private struct LoadingNote: View {
 /// Where the 5-hour card goes when there is no window to show.
 private struct NoWindowNote: View {
     let hasReading: Bool
+    /// Why none can come until you fix something (`Snapshot.probeBlocked`): Claude Code missing, or not starting.
+    var blocked: String? = nil
 
     private var title: String { hasReading ? "Waiting for a 5-hour reading" : "No limit reading yet" }
-    private var hint: String { hasReading ? "One comes with your next message." : "Press Sync to take one." }
+    // The same with or without a reading: Sync takes none while no window is open (1.4 said "Press Sync to
+    // take one."). Not while Claude Code is missing: no message brings one then, and the footer says what to do.
+    private var hint: String { blocked ?? "One comes with your next message." }
 
     var body: some View {
         NoteRow {

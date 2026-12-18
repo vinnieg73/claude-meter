@@ -22,6 +22,26 @@ struct HistoryWeekChart: View {
         return (start, end)
     }
 
+    /// Where the even pace counts from: the week's start, or an early reset in it (the whole limit is back for
+    /// what is left of the week). The reset is where Value this week counts from, as its header says; failing
+    /// that, where the climb drops to 0.
+    private var paceStart: Date? {
+        guard let week else { return nil }
+        if let begin = h.value?.begin, begin > week.start.addingTimeInterval(60), begin < week.end { return begin }
+        let s = h.weekSeries
+        let restart = s.indices.dropFirst().last { i in
+            s[i].pct == 0 && s[i - 1].pct > 0 && s[i].at.timeIntervalSince(s[i - 1].at) <= 1
+        }
+        return restart.map { s[$0].at } ?? week.start
+    }
+
+    /// Under a day old: the climb is a short stretch in the corner, and the chart says why.
+    private var young: TimeInterval? {
+        guard let start = paceStart, let now = h.weekSeries.last?.at else { return nil }
+        let age = now.timeIntervalSince(start)
+        return age >= 0 && age < 86400 ? age : nil
+    }
+
     /// Now on the climb, and where the average pace takes it by the reset. Without a pace to
     /// project there is no dashed line, so no legend entry for it either.
     private var average: (now: PacePoint, atReset: Double)? {
@@ -32,17 +52,8 @@ struct HistoryWeekChart: View {
     var body: some View {
         // Spaced as the 5-hour windows chart above it is, so the two modules keep one rhythm.
         VStack(alignment: .leading, spacing: 6) {
-            HStack(alignment: .firstTextBaseline, spacing: 8) {
-                ModuleTitle(symbol: "calendar", title: "This week")
-                Spacer(minLength: 0)
-                if let summary {
-                    // The chart below carries these facts for VoiceOver, spoken properly.
-                    Text(summary)
-                        .font(Theme.meta).monospacedDigit().foregroundStyle(.secondary)
-                        .lineLimit(1)
-                        .accessibilityHidden(true)
-                }
-            }
+            // The chart below carries the summary's facts for VoiceOver, spoken properly.
+            HistoryHeader(symbol: "calendar", title: "This week", detail: summary, detailHidden: true)
             if let week {
                 chart(from: week.start, to: week.end)
                 legend
@@ -64,11 +75,28 @@ struct HistoryWeekChart: View {
         // that has run past the cap.
         let peak = Self.plotted(max(h.weekSeries.map(\.pct).max() ?? 0, h.weekAtReset ?? 0))
         let gridline = strong ? Theme.quiet : Theme.track
+        let top = max(110, peak * 1.06)
+        let from = paceStart ?? start
         return Chart {
+            // What is left of the week, faintly shaded, so an early week reads as a week still to come rather
+            // than as an empty chart. The scale stays 0–100%: the cap is the cap whatever the week's age.
+            if let now, now.at < end {
+                RectangleMark(xStart: .value("Now", now.at), xEnd: .value("Reset", end),
+                              yStart: .value("Floor", 0), yEnd: .value("Top", top))
+                    .foregroundStyle(Color.primary.opacity(0.03))
+                    .annotation(position: .overlay, alignment: .topLeading, spacing: 0) {
+                        if let young {
+                            Text("The week \(from > start ? "reset early" : "began") \(Self.age(young)) ago.")
+                                .font(Theme.meta).foregroundStyle(Color.secondary)
+                                .padding(.leading, 8).padding(.top, 22) // under the cap line
+                                .accessibilityHidden(true)
+                        }
+                    }
+            }
             RuleMark(y: .value("Cap", 100))
                 .foregroundStyle(Color.secondary.opacity(strong ? 0.9 : 0.55))
                 .lineStyle(StrokeStyle(lineWidth: 1, dash: [3, 3]))
-            ForEach(Array([PacePoint(at: start, pct: 0), PacePoint(at: end, pct: 100)].enumerated()),
+            ForEach(Array([PacePoint(at: from, pct: 0), PacePoint(at: end, pct: 100)].enumerated()),
                     id: \.offset) { _, p in
                 LineMark(x: .value("Time", p.at), y: .value("Used", p.pct), series: .value("Series", "even"))
                     .foregroundStyle(evenColor)
@@ -107,7 +135,7 @@ struct HistoryWeekChart: View {
             }
         }
         .chartXScale(domain: start...end)
-        .chartYScale(domain: 0...max(110, peak * 1.06))
+        .chartYScale(domain: 0...top)
         // The labels say Color.secondary: inside a chart a bare .secondary resolves against the
         // chart's foreground and comes out blue.
         .chartXAxis {
@@ -165,9 +193,17 @@ struct HistoryWeekChart: View {
 
     // MARK: - Summary
 
+    /// "40 min", "6 hours".
+    private static func age(_ seconds: TimeInterval) -> String {
+        let hours = Int(seconds / 3600)
+        return seconds < 3600 ? "\(max(1, Int(seconds / 60))) min" : hours == 1 ? "1 hour" : "\(hours) hours"
+    }
+
     private var summary: String? {
-        guard let now = h.weekNow, let week else { return nil }
-        let even = Date().timeIntervalSince(week.start) / week.end.timeIntervalSince(week.start) * 100
+        guard let now = h.weekNow, let week, let from = paceStart, week.end > from else { return nil }
+        // From an early reset if there was one: measured from the week's start, a week reset two days ago
+        // read as far behind an even pace it no longer has to keep.
+        let even = min(100, max(0, Date().timeIntervalSince(from) / week.end.timeIntervalSince(from) * 100))
         let gap = now - even
         var parts = ["\(Fmt.pct(now)) used"]
         parts.append(abs(gap) < 2 ? "on an even pace"

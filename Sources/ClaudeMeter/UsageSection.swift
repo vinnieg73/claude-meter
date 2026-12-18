@@ -14,7 +14,7 @@ struct UsageSection: View {
             // Left out when there is nothing to list (a fresh day), so the empty stack doesn't
             // leave a double gap between the header and the chart.
             if week || !s.projects.isEmpty {
-                VStack(spacing: 1) {
+                VStack(spacing: 2) {
                     if week { weekRows } else { todayRows }
                 }
             }
@@ -30,27 +30,46 @@ struct UsageSection: View {
 
     // MARK: Header
 
-    /// The Today / This week picker (or just "Today" while there is no weekly split), and the
-    /// summary on the right, on the picker's baseline.
+    /// "Today", or "Today  This week" as words to pick from while there is a weekly split, and the summary on the
+    /// right, on the title's baseline. One family in both states (1.5): the same words, size and place, so the
+    /// module doesn't jump when the weekly split comes or goes; the picked one sits on a soft pill.
     private func header(week: Bool) -> some View {
         HStack(alignment: .firstTextBaseline, spacing: 8) {
             if s.weekShares.isEmpty {
-                ModuleTitle(symbol: "sun.max", title: "Today")
+                Text("Today").font(Theme.title)
+                    .accessibilityAddTraits(.isHeader)
             } else {
-                Picker("Time range", selection: $weekScope) {
-                    Text("Today").tag(false)
-                    Text("This week").tag(true)
+                HStack(alignment: .firstTextBaseline, spacing: 12) {
+                    scope("Today", week: false, on: !week, lead: 4)
+                    scope("This week", week: true, on: week)
                 }
-                .pickerStyle(.segmented)
-                .labelsHidden()
-                .controlSize(.small)
-                .fixedSize()
+                .accessibilityElement(children: .contain)
+                .accessibilityLabel("Time range")
             }
             Spacer(minLength: 6)
             summary(week: week)
                 .font(Theme.meta).monospacedDigit().foregroundStyle(.secondary)
                 .lineLimit(1).minimumScaleFactor(0.85)
         }
+    }
+
+    /// One of the two ranges: a title-sized word, gray until picked. The pill is drawn outside the word's
+    /// frame, so the words sit exactly where the plain "Today" title does; `lead` keeps the first word's pill
+    /// clear of the module's edge.
+    private func scope(_ title: String, week: Bool, on: Bool, lead: CGFloat = 5) -> some View {
+        Button { weekScope = week } label: {
+            Text(title)
+                .font(Theme.title)
+                .foregroundStyle(on ? Color.primary : Color.secondary)
+                .background {
+                    if on {
+                        Capsule().fill(Theme.track).padding(.leading, -lead).padding(.trailing, -5).padding(.vertical, -2)
+                    }
+                }
+                .contentShape(Rectangle().inset(by: -3))
+        }
+        .buttonStyle(.plain)
+        .accessibilityAddTraits(on ? [.isSelected] : [])
     }
 
     @ViewBuilder
@@ -104,44 +123,41 @@ struct UsageSection: View {
 
     // MARK: Rows
 
-    /// Each project's share of today, drawn behind its row, and each cloud session title's ("Cloud: …", the
-    /// bar This week gives it).
+    /// Each project's share of today, as a bar under its row, and each cloud session title's ("Cloud: …", the
+    /// darker bar This week gives it).
     @ViewBuilder
     private var todayRows: some View {
         let top = max(s.projects.first?.cost ?? 1, 0.01)
         ForEach(s.projects.prefix(4)) { row in
-            BarRow(name: row.id, value: Fmt.dollars(row.cost), fraction: row.cost / top,
-                   tint: row.cloud ? Color.primary : Theme.neutral)
+            BarRow(name: row.id, value: Fmt.dollars(row.cost), fraction: row.cost / top, strong: row.cloud)
                 .accessibilityElement(children: .combine)
         }
     }
 
-    /// Each project, and each cloud session title ("Cloud: …", a gray bar: exact, but not this Mac's), as
+    /// Each project, and each cloud session title ("Cloud: …", a darker bar: exact, but not this Mac's), as
     /// a share of the weekly limit (its spend alongside), and what neither accounts for.
     @ViewBuilder
     private var weekRows: some View {
         let top = max(s.weekShares.first?.pct ?? 1, 0.01)
         ForEach(s.weekShares.prefix(4)) { share in
             BarRow(name: share.id, value: Fmt.pct(share.pct), detail: Fmt.dollars(share.cost),
-                   fraction: share.pct / top, tint: share.cloud ? Color.primary : Theme.neutral)
+                   fraction: share.pct / top, strong: share.cloud)
                 .accessibilityElement(children: .combine)
         }
         if let elsewhere = s.weekElsewhere {
-            // No bar, set apart, and quieter than the projects: this part is an estimate, from neither
-            // this Mac nor the cloud sessions list. The empty detail keeps its % in the projects' column.
-            BarRow(name: "Other (chat, phone, other computers)", value: Fmt.pct(elsewhere), detail: "", fraction: 0)
+            // No bar, and quieter than the projects: this part is an estimate, from neither this Mac nor the
+            // cloud sessions list. The empty detail keeps its % in the projects' column.
+            BarRow(name: "Other (chat, phone, other computers)", value: Fmt.pct(elsewhere), detail: "", fraction: 0, bar: false)
                 .foregroundStyle(.secondary)
-                .padding(.top, 3)
                 .accessibilityElement(children: .combine)
         }
     }
 }
 
-/// Spend per day for the last 7 days (this Mac and the cloud sessions together), today highlighted.
+/// Spend per day for the last 7 days (this Mac and the cloud sessions together), today marked: its bar
+/// darker and its day's letter in primary.
 struct DailyChart: View {
     let daily: [DayBar]
-
-    private static let axisFont = Font.system(size: 9)
 
     var body: some View {
         let tallest = daily.map(\.cost).max() ?? 0
@@ -151,33 +167,35 @@ struct DailyChart: View {
             BarMark(x: .value("Day", bar.day, unit: .day), y: .value("Cost", bar.cost), width: .ratio(0.6))
                 // Rounded at the top only: the bottom sits on the baseline.
                 .clipShape(UnevenRoundedRectangle(topLeadingRadius: 3, topTrailingRadius: 3, style: .continuous))
-                .foregroundStyle(isToday ? Color.primary.opacity(0.55) : Theme.quiet)
+                .foregroundStyle(Color.primary.opacity(isToday ? 0.62 : 0.2))
                 // The accent says "today" to the eye; say it to VoiceOver too.
                 .accessibilityLabel(isToday ? "Today" : bar.day.formatted(.dateTime.weekday(.wide)))
                 .accessibilityValue(Fmt.dollars(bar.cost) + (bar.cloud >= 0.005 ? ", \(Fmt.dollars(bar.cloud)) of it cloud sessions" : ""))
         }
         .chartYScale(domain: 0...top)
         .chartXAxis {
-            AxisMarks(values: .stride(by: .day)) { _ in
+            AxisMarks(values: .stride(by: .day)) { value in
+                let isToday = value.as(Date.self).map { Calendar.current.isDateInToday($0) } ?? false
                 // Centered in the day's slot, which is where its bar is.
                 AxisValueLabel(format: .dateTime.weekday(.narrow), centered: true)
-                    .font(Self.axisFont)
-                    .foregroundStyle(Color.secondary)
+                    .font(isToday ? Theme.axis.weight(.semibold) : Theme.axis)
+                    .foregroundStyle(isToday ? Color.primary : Color.secondary)
             }
         }
         .chartYAxis {
-            // Gridlines at the bottom, middle and top; only the top says what it is.
+            // Gridlines at the bottom, middle and top; only the top says what it is, level with its line.
             AxisMarks(position: .trailing, values: [0, top / 2, top]) { value in
                 AxisGridLine(stroke: StrokeStyle(lineWidth: 0.5))
-                    .foregroundStyle(Theme.track)
+                    // The baseline and the labelled top line a step darker than the middle one.
+                    .foregroundStyle(value.as(Double.self) == top / 2 ? Theme.track : Theme.quiet)
                 if tallest > 0, value.as(Double.self) == top {
-                    AxisValueLabel { Text(Self.label(top)).monospacedDigit() }
-                        .font(Self.axisFont)
+                    AxisValueLabel(anchor: .leading, horizontalSpacing: 4) { Text(Self.label(top)).monospacedDigit() }
+                        .font(Theme.axis)
                         .foregroundStyle(Color.secondary)
                 }
             }
         }
-        .frame(height: 40)
+        .frame(height: 46)
         .padding(.top, 4)
         .accessibilityLabel("Spend per day, last 7 days")
     }

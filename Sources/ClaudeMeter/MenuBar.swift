@@ -22,7 +22,7 @@ enum MenuBar {
         if s.menuTitle != "Claude" { // while loading the title is just the name
             if let f = s.fiveHour, s.menuTitle.contains(" wk "), !s.menuTitle.hasPrefix(Fmt.pct(f.pct)),
                !s.menuTitle.hasPrefix("~" + Fmt.pct(f.pct)) {
-                text += ", " + (f.exact ? "" : "about ") + Fmt.pct(f.pct)
+                text += ", " + (f.exact && !f.blind ? "" : "about ") + Fmt.pct(f.pct)
             }
             text += ", " + s.menuTitle.replacingOccurrences(of: "~", with: "about ")
                 .replacingOccurrences(of: " wk ", with: ", weekly ")
@@ -170,9 +170,10 @@ enum MenuBar {
 
     // MARK: - Preview
 
-    /// Whether a title is a cap warning: a run-out clock ("10:49 AM") or the word "cap".
+    /// Whether a title is a cap warning: a run-out clock ("10:49 AM") or the word "cap". The real clock
+    /// (`Fmt.periodClock`) puts a narrow no-break space (U+202F) before AM and PM, not a plain one.
     static func isCapTitle(_ text: String) -> Bool {
-        text.contains("cap ") || text.contains(" AM") || text.contains(" PM")
+        text.contains("cap ") || ["AM", "PM"].contains { text.contains(" " + $0) || text.contains("\u{202F}" + $0) }
     }
 
     /// `--render out.png --icons`: the status item on a light menu bar and a dark one, at 4x. Real
@@ -205,6 +206,7 @@ enum MenuBar {
             ("~71% · Sun 9:40 AM", 71, .warn),
             ("~99% · Wed 10:49 AM", 99, .critical), // the longest without a 5-hour limit (176 pt with the ring)
             ("~92% · 18h20m", 92, .critical),
+            ("~40% · 3d0h", 40, .normal), // signed out over a blank weekly card: the last % read, not a current one
         ]
         let scale: CGFloat = 4 // sheet pixels per point
         let densities: [(density: CGFloat, label: String)] = [(scale, "ring 4x"), (2, "Retina 2x"), (1, "plain 1x")]

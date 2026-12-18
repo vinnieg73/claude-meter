@@ -22,7 +22,10 @@ struct PlanFitSection: View {
             }
             if !h.plans.isEmpty {
                 HStack(alignment: .top, spacing: 8) {
-                    ForEach(h.plans) { PlanCard(fit: $0, judged: judged, complete: complete, showWindows: !h.noFiveHourLimit, paceLabel: h.weekRateIsAverage ? "at your average" : "at this pace") }
+                    ForEach(h.plans) {
+                        PlanCard(fit: $0, judged: judged, complete: complete, showWindows: !h.noFiveHourLimit,
+                                 windowsMeasured: h.calibrated, paceLabel: h.weekRateIsAverage ? "at your average" : "at this pace")
+                    }
                 }
             }
             if let verdict {
@@ -76,7 +79,8 @@ private extension PlanFit {
 
 // MARK: - Plan card
 
-/// One plan: its name, whether it covers the week, and the three numbers behind that.
+/// One plan: its name, whether it covers the week, and the three numbers behind that. The three cards
+/// are drawn alike; yours says so in words.
 private struct PlanCard: View {
     let fit: PlanFit
     /// False when nothing was measured, so there is no fit to claim.
@@ -85,44 +89,53 @@ private struct PlanCard: View {
     let complete: Bool
     /// False with no 5-hour limit: the plans differ by their week alone, so the window rows go.
     let showWindows: Bool
+    /// False before calibration: no window was measured, so "never" capped and "0%" would be claims ("–").
+    let windowsMeasured: Bool
     let paceLabel: String
+
+    /// "Fits" or "Doesn't fit", in words where a symbol was (1.4): said only once it is earned.
+    private var fitWord: String? {
+        guard judged, (complete && (fit.peak != nil || !fit.hasFiveHour)) || !fit.fits else { return nil }
+        return fit.fits ? "Fits" : "Doesn't fit"
+    }
 
     var body: some View {
         VStack(alignment: .leading, spacing: 6) {
-            HStack(spacing: 5) {
+            HStack(alignment: .firstTextBaseline, spacing: 5) {
                 Text(fit.plan.name).font(.system(size: 13, weight: .semibold)).lineLimit(1)
-                if fit.current { Chip(text: "you").fixedSize() }
+                if fit.current {
+                    Text("your plan").font(Theme.meta).foregroundStyle(.secondary).lineLimit(1).fixedSize()
+                }
                 Spacer(minLength: 4)
-                if judged, (complete && (fit.peak != nil || !fit.hasFiveHour)) || !fit.fits {
-                    Image(systemName: fit.fits ? "checkmark.circle" : "exclamationmark.circle")
-                        .font(.system(size: 13))
+                if let fitWord {
+                    Text(fitWord)
+                        .font(Theme.meta.weight(.medium))
                         .foregroundStyle(fit.fits ? Color.secondary : Color.primary)
-                        .accessibilityLabel(fit.fits ? "Fits" : "Doesn't fit")
+                        .lineLimit(1).fixedSize()
                 }
             }
             .padding(.bottom, 2)
             if showWindows {
-                PlanStat(label: "Capped (7 days)", value: capped, warn: fit.capped > 0)
-                PlanStat(label: "Busiest window", value: busiest, warn: (fit.peak ?? 0) >= 100)
+                PlanStat(label: "Capped (7 days)", value: capped, warn: windowsMeasured && fit.capped > 0)
+                PlanStat(label: "Busiest window", value: busiest, warn: windowsMeasured && (fit.peak ?? 0) >= 100)
             }
             PlanStat(label: "Weekly limit \(paceLabel)", value: weekly, warn: fit.weekOver || fit.weekRunsOut != nil)
         }
         .padding(9)
         .frame(maxWidth: .infinity, alignment: .leading)
-        .background(RoundedRectangle(cornerRadius: 8, style: .continuous)
-            .fill(fit.current ? Color.primary.opacity(0.07) : Theme.surface))
-        .overlay(RoundedRectangle(cornerRadius: 8, style: .continuous)
-            .strokeBorder(fit.current ? Color.primary.opacity(0.35) : Theme.hairline,
-                          lineWidth: fit.current ? 1 : 0.5))
+        .background(RoundedRectangle(cornerRadius: 8, style: .continuous).fill(Theme.surface))
+        .overlay(RoundedRectangle(cornerRadius: 8, style: .continuous).strokeBorder(Theme.hairline, lineWidth: 0.5))
         .accessibilityElement(children: .combine)
     }
 
     private var capped: StatValue {
-        StatValue(number: fit.capped == 0 ? "never" : "\(fit.capped)×")
+        guard windowsMeasured else { return StatValue(number: "–", quiet: true) }
+        return StatValue(number: fit.capped == 0 ? "never" : "\(fit.capped)×")
     }
 
     private var busiest: StatValue {
         guard let peak = fit.peak else { return StatValue(number: fit.hasFiveHour ? "not measured" : "no 5-hour limit", quiet: true) }
+        guard windowsMeasured else { return StatValue(number: "–", quiet: true) }
         let (number, unit) = StatValue.split(HistoryView.peak(peak))
         return StatValue(number: number, unit: unit)
     }
@@ -147,15 +160,18 @@ private struct PlanStat: View {
     var body: some View {
         VStack(alignment: .leading, spacing: 1) {
             Text(label).font(Theme.meta).foregroundStyle(.secondary).lineLimit(1)
+            // No shrink-to-fit: a value scaled down came out a different size from its peers on the other
+            // cards. The longest ("runs out Wed 10:10 PM") fits a card's width.
             Text(value.styled(warn: warn))
-                .lineLimit(1).minimumScaleFactor(0.8)
+                .lineLimit(1)
                 .accessibilityLabel(value.spoken)
         }
     }
 }
 
-/// A card value with its small print split off so the number leads: the "~" and the unit are
-/// smaller, as in the dropdown's big percentages, and "at reset" recedes.
+/// A card value with its small print split off so the figure leads. The figure and its unit are one size
+/// on every card ("58%", "Mon 8:13 PM", "never"); the words around it ("~", "runs out", "at reset") are
+/// smaller and gray, and turn primary only where they are the problem ("runs out").
 private struct StatValue {
     var lead = ""
     let number: String
@@ -166,8 +182,7 @@ private struct StatValue {
 
     private static let normal = Font.system(size: 13, weight: .medium, design: .rounded).monospacedDigit()
     private static let strong = Font.system(size: 13, weight: .semibold, design: .rounded).monospacedDigit()
-    private static let small = Font.system(size: 11, weight: .semibold, design: .rounded).monospacedDigit()
-    private static let smallQuiet = Font.system(size: 11, weight: .medium, design: .rounded).monospacedDigit()
+    private static let small = Font.system(size: 11, weight: .medium, design: .rounded).monospacedDigit()
 
     /// "58%" is ("58", "%"); "100%+" is ("100", "%+").
     static func split(_ text: String) -> (number: String, unit: String) {
@@ -184,10 +199,9 @@ private struct StatValue {
             return piece
         }
         // The "~" steps back; "runs out" is half the message.
-        return piece(lead, Self.small, warn ? tint : tint.opacity(0.7))
-            + piece(number, warn ? Self.strong : Self.normal, tint)
-            + piece(unit, Self.small, tint)
-            + piece(trail, Self.smallQuiet, Color.secondary)
+        return piece(lead, Self.small, warn ? tint : Color.secondary)
+            + piece(number + unit, warn ? Self.strong : Self.normal, tint)
+            + piece(trail, Self.small, Color.secondary)
     }
 
     /// As VoiceOver should read it: "about 70% at reset", not "tilde 70%".
@@ -204,62 +218,58 @@ private struct Verdict {
     let tone: Tone
 }
 
-/// The answer under the cards, in a plain box: the words and the symbol say how the plan fits.
+/// The answer under the cards, in a plain box, in words alone (1.4 led with a symbol): a problem is
+/// set a little heavier, nothing-to-judge in gray.
 private struct VerdictCallout: View {
     let verdict: Verdict
 
-    private var tint: Color {
-        switch verdict.tone {
-        case .fits, .neutral: .secondary
-        case .trouble: .primary
-        }
-    }
-
-    private var symbol: String {
-        switch verdict.tone {
-        case .fits: "checkmark.circle"
-        case .trouble: "exclamationmark.circle"
-        case .neutral: "lightbulb"
-        }
-    }
-
     var body: some View {
         let shape = RoundedRectangle(cornerRadius: 8, style: .continuous)
-        HStack(alignment: .firstTextBaseline, spacing: 7) {
-            Image(systemName: symbol).foregroundStyle(tint).accessibilityHidden(true)
-            Text(verdict.text).fixedSize(horizontal: false, vertical: true)
-        }
-        .font(.system(size: 12))
-        .padding(.horizontal, 9)
-        .padding(.vertical, 6)
-        .frame(maxWidth: .infinity, alignment: .leading)
-        .background(shape.fill(Theme.surface))
-        .overlay(shape.strokeBorder(Theme.hairline, lineWidth: 0.5))
-        .accessibilityElement(children: .combine)
+        Text(verdict.text)
+            .fixedSize(horizontal: false, vertical: true)
+            .font(.system(size: 12, weight: verdict.tone == .trouble ? .medium : .regular))
+            .foregroundStyle(verdict.tone == .neutral ? Color.secondary : Color.primary)
+            .padding(.horizontal, 9)
+            .padding(.vertical, 6)
+            .frame(maxWidth: .infinity, alignment: .leading)
+            .background(shape.fill(Theme.surface))
+            .overlay(shape.strokeBorder(Theme.hairline, lineWidth: 0.5))
     }
 }
 
 // MARK: - Footnote
 
-/// What the History estimates rest on.
+/// What the History estimates rest on: four short labelled lines (1.4 had one dense paragraph). The finer
+/// print (Ultra's temporary 5-hour limit, what Other covers) is in Help.
 struct HistoryFootnote: View {
     let h: History
     let plan: Plan
 
     var body: some View {
-        Text(text)
-            .font(Theme.meta).foregroundStyle(.secondary)
-            .lineSpacing(1.5)
-            .fixedSize(horizontal: false, vertical: true)
-            // In line with what the modules hold, not with their edges.
-            .padding(.horizontal, 10)
+        Grid(alignment: .leadingFirstTextBaseline, horizontalSpacing: 8, verticalSpacing: 3) {
+            ForEach(lines, id: \.label) { line in
+                GridRow {
+                    Text(line.label).fontWeight(.semibold).gridColumnAlignment(.leading)
+                    Text(line.text).fixedSize(horizontal: false, vertical: true)
+                        .frame(maxWidth: .infinity, alignment: .leading)
+                }
+                .accessibilityElement(children: .combine)
+            }
+        }
+        .font(Theme.meta).foregroundStyle(.secondary)
+        // In line with what the modules hold, not with their edges.
+        .padding(.horizontal, 10)
     }
 
-    private var text: String {
-        var text = "Estimates use this Mac's Claude Code logs and today's calibration; claude.ai chat and other devices only show up in exact readings. Days spent mostly on a different model than usual (Fable, say) are priced differently and may read high."
-        if let since = h.exactSince { text += " Exact readings logged since \(Fmt.when(since))." }
-        text += " Plan fit scales your use by each plan's limits as claude.com/pricing lists them: Pro 1×, Max 5× (5-hour and week), Ultra 10× the week with no 5-hour limit once Anthropic verifies the account (before that, its temporary 5-hour limit is taken as the old Max 20×)."
-        text += " In Value this week, \"Cloud sessions\" is exact, from the sessions list; \"Other\" is claude.ai chat, the phone and other computers, estimated from the weekly %; and \(plan.name) is priced at $\(Int(plan.monthlyPrice)) a month (\(WeekValueSection.price(plan.weeklyPrice)) a week)."
-        return text
+    private var lines: [(label: String, text: String)] {
+        var estimates = "From this Mac's Claude Code logs, your cloud sessions and today's calibration. Chat, the phone and other computers show up only in exact readings"
+        estimates += h.exactSince.map { " (logged since \(Fmt.when($0)))." } ?? "."
+        return [
+            ("Estimates", estimates),
+            ("Value", "Cloud sessions are exact; Other is worked out from the weekly %. "
+                + "\(plan.name) costs $\(Int(plan.monthlyPrice)) a month (\(WeekValueSection.price(plan.weeklyPrice)) a week)."),
+            ("Plan fit", "Your use scaled to Pro 1×, Max 5×, Ultra 10× the week, as claude.com/pricing lists them."),
+            ("Models", "A day mostly on a model you rarely use (Fable, say) is priced differently and may read high."),
+        ]
     }
 }

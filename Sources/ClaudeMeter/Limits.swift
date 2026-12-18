@@ -158,6 +158,9 @@ struct PersistedState: Codable {
     /// A field was there but wouldn't read, so it fell back to its default. Not saved: it tells the
     /// store to set the file aside before writing the rest back over it.
     var damaged = false
+    /// Which fields those were, by key. Not saved: the store takes what the meter had learned (`calibration`,
+    /// `checks`) from its backup copy when one of them is here.
+    var lost: [String] = []
 
     enum CodingKeys: String, CodingKey {
         case lastExact, checks, calibration, probeError, probeRetryAt, tapSeen, notified, fable, fableChecked, fableNone, sessionResets
@@ -168,9 +171,9 @@ struct PersistedState: Codable {
 
     init(from decoder: Decoder) throws {
         let c = try decoder.container(keyedBy: CodingKeys.self)
-        var bad = false
+        var bad: [String] = []
         func field<T: Decodable>(_ type: T.Type, _ key: CodingKeys) -> T? {
-            do { return try c.decodeIfPresent(type, forKey: key) } catch { bad = true; return nil }
+            do { return try c.decodeIfPresent(type, forKey: key) } catch { bad.append(key.stringValue); return nil }
         }
         lastExact = field(ExactReading.self, .lastExact)
         checks = field([Check].self, .checks)
@@ -192,7 +195,8 @@ struct PersistedState: Codable {
         // Read again from the keychain within seconds of launch, so likewise.
         signIn = (try? c.decodeIfPresent(SignInRecord.self, forKey: .signIn)) ?? nil
         signedOutTold = field(Date.self, .signedOutTold)
-        damaged = bad
+        damaged = !bad.isEmpty
+        lost = bad
     }
 }
 
@@ -305,14 +309,45 @@ final class StateStore {
     private var unreadable = false
     /// The cap warning as the file holds it: what it held at launch, then what each save wrote.
     private(set) var savedWarning: CapWarning?
+    /// The file wouldn't read, whole or in part, in words for the footer (`Meter.start`); nil when it read.
+    private(set) var recovery: String?
+    /// When the backup copy was last written, this run.
+    private var backedUpAt: Date?
+
+    /// A copy of the state as last saved: at the first save of each run, then daily (`save`). Read only when
+    /// state.json won't read, so a damaged file costs a day of learning at most, not the caps.
+    static var backup: URL { Paths.support.appendingPathComponent("state.backup.json") }
+    // In words for the footer (`Meter.damagedNotice` adds that the file is kept) and `--status`.
+    static let startedOverNotice = "Claude Meter's saved state was damaged, so it started over: the caps are learned "
+        + "again from the next readings."
+    static let partNotice = "Part of Claude Meter's saved state couldn't be read, so that part started over."
+    static func backupNotice(_ from: Date) -> String {
+        "Claude Meter's saved state was damaged, so it went back to its copy from \(Fmt.when(from))."
+    }
+    static func partBackupNotice(_ from: Date) -> String {
+        "Part of Claude Meter's saved state couldn't be read, so that part came from its copy from \(Fmt.when(from))."
+    }
+    static func learnedNotice(_ from: Date) -> String { "What it had learned came from its copy from \(Fmt.when(from))." }
+    /// What a part-read file may take from the copy: learned over days, and nothing an older value can repeat or undo.
+    private static let learned = [PersistedState.CodingKeys.calibration.stringValue, PersistedState.CodingKeys.checks.stringValue]
+
+    /// The backup copy and when it was written, if it reads whole.
+    private static func readBackup() -> (state: PersistedState, at: Date)? {
+        guard let data = try? Data(contentsOf: backup),
+              let copy = try? JSONCoding.decoder().decode(PersistedState.self, from: data), !copy.damaged else { return nil }
+        let at = (try? backup.resourceValues(forKeys: [.contentModificationDateKey]))?.contentModificationDate
+        return (copy, at ?? Date())
+    }
 
     init() {
+        var part = false
         do {
             let data = try Data(contentsOf: Paths.state)
             if let saved = try? JSONCoding.decoder().decode(PersistedState.self, from: data) {
                 state = saved
                 // What read is kept; the file as it was is set aside at the first save, not overwritten.
                 unreadable = saved.damaged
+                part = saved.damaged
             } else {
                 state = PersistedState()
                 unreadable = true
@@ -324,6 +359,27 @@ final class StateStore {
             let missing = (error as NSError).domain == NSCocoaErrorDomain
                 && (error as NSError).code == NSFileReadNoSuchFileError
             unreadable = !missing
+        }
+        // The last good copy beats starting over. A file that read in part keeps what read: that is newer than the
+        // copy, and rolling back the alerts sent or the 5-hour switch would repeat or undo them. Only what the meter
+        // had learned (the caps, its accuracy record) comes from the copy when that part is what wouldn't read:
+        // without this the first save, seconds after launch, wrote the state with no caps over the copy that still
+        // had them. Read only: nothing is written here (`--status` and the renders make a store too).
+        if part {
+            recovery = Self.partNotice
+            if state.lost.contains(where: Self.learned.contains), let copy = Self.readBackup() {
+                if state.lost.contains(Self.learned[0]) { state.calibration = copy.state.calibration }
+                if state.lost.contains(Self.learned[1]) { state.checks = copy.state.checks }
+                recovery = state.lost.allSatisfy(Self.learned.contains) ? Self.partBackupNotice(copy.at)
+                                                                        : Self.partNotice + " " + Self.learnedNotice(copy.at)
+            }
+        } else if unreadable {
+            if let copy = Self.readBackup() {
+                state = copy.state
+                recovery = Self.backupNotice(copy.at)
+            } else {
+                recovery = Self.startedOverNotice
+            }
         }
         let now = Date()
         // A reading dated in the future would block every later one; drop it and take a new one.
@@ -364,7 +420,13 @@ final class StateStore {
             unreadable = false
         }
         Paths.makeSupport()
-        if (try? data.write(to: Paths.state, options: .atomic)) != nil { savedWarning = state.capWarning }
+        guard (try? data.write(to: Paths.state, options: .atomic)) != nil else { return }
+        savedWarning = state.capWarning
+        let now = Date()
+        if backedUpAt.map({ now.timeIntervalSince($0) >= 86400 || now < $0 }) ?? true,
+           (try? data.write(to: Self.backup, options: .atomic)) != nil {
+            backedUpAt = now
+        }
     }
 }
 

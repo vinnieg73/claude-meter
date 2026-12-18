@@ -52,22 +52,29 @@ enum HistoryLog {
         return try? JSONCoding.decoder().decode(ExactReading.self, from: chunk[chunk.startIndex..<end])
     }
 
-    /// Drops lines older than five weeks, once they're there to drop.
+    /// Drops lines older than five weeks, once they're there to drop. Only those: every other line is kept as
+    /// it was written, byte for byte, including one that won't read (a write cut short, or a newer version's
+    /// shape: this version can't tell its age) and an unfinished last line. A file that won't read whole is
+    /// left alone, so a failed read can never write the history over with what little did read.
     static func compact() {
         let cutoff = Date().addingTimeInterval(-keep)
-        // A first line that won't read (a write cut short) can't say, so go by the first that does,
-        // or the log would never be pruned.
-        var everything: [ExactReading]?
-        if firstReading() == nil { everything = load().readings }
-        guard let first = firstReading() ?? everything?.first, first.at < cutoff else { return }
-        let readings = everything ?? load().readings
-        let encoder = JSONCoding.encoder()
+        // Nearly every day nothing is old enough to go, and the first line says so. A first line that won't
+        // read can't say, so then the whole file is looked at.
+        if let first = firstReading(), first.at >= cutoff { return }
+        guard let data = try? Data(contentsOf: Paths.history), let lastNewline = data.lastIndex(of: 0x0A) else { return }
+        let decoder = JSONCoding.decoder()
         var out = Data()
-        for r in readings where r.at >= cutoff {
-            guard let line = try? encoder.encode(r) else { continue }
-            out.append(line)
+        var dropped = false
+        for line in data[data.startIndex...lastNewline].split(separator: 0x0A) {
+            if let r = try? decoder.decode(ExactReading.self, from: Data(line)), r.at < cutoff {
+                dropped = true
+                continue
+            }
+            out.append(contentsOf: line)
             out.append(0x0A)
         }
+        guard dropped else { return }
+        out.append(contentsOf: data[data.index(after: lastNewline)...])
         try? out.write(to: Paths.history, options: .atomic)
     }
 }

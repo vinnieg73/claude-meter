@@ -1261,10 +1261,46 @@ extension Meter {
         absorb(longBefore)
         expect(store.state.lastExact?.fiveHour?.pct == 40, "a probe launched long before the held reading replaced it")
 
+        // Fast mode bills double only on the models that have it (1.5, from the live pricing and fast mode pages,
+        // Dec 17): Fable 5.2, Mythos 5.2, Opus 5.5 and Opus 5. Opus 4.8 has none, so a "fast" turn on it is billed
+        // at its standard rate; 1.4 doubled it.
+        func millionOut(_ model: String, fast: Bool) -> Double {
+            Pricing.cost(model: model, input: 0, output: 1_000_000, cacheRead: 0, write5m: 0, write1h: 0, fast: fast)
+        }
+        expect(abs(millionOut("claude-opus-4-8", fast: true) - 25) < 0.001,
+               "a fast Opus 4.8 turn costs $\(millionOut("claude-opus-4-8", fast: true)) a million output tokens, not its standard $25")
+        expect(abs(millionOut("claude-opus-5-5", fast: true) - 40) < 0.001,
+               "a fast Opus 5.5 turn costs $\(millionOut("claude-opus-5-5", fast: true)) a million output tokens, not double its $20")
+
+        // History's week climb counts the cloud sessions (1.5), as the cap it is drawn against does. From this Mac's
+        // logs alone, scaled up to the week's %, a week of project threads took its whole shape from the odd turn here.
+        // A week four days old at 40% ($100 cap): $15 here in its first hour, $25 in the cloud a day ago. Two days in
+        // it stood at 15%, not 40%.
+        let climbNow = mark.addingTimeInterval(10 * 86400)
+        let climbStart = climbNow.addingTimeInterval(-4 * 86400)
+        let heldSpend = cloudSpend
+        setUp(now: climbNow, turns: [turn(climbStart.addingTimeInterval(3600), output: 1_000_000)],
+              reading: ExactReading(at: climbNow.addingTimeInterval(-60), source: "probe",
+                                    weekly: Window(pct: 40, resetsAt: climbNow.addingTimeInterval(3 * 86400),
+                                                   at: climbNow.addingTimeInterval(-60))),
+              cap5h: nil, capWeek: 100)
+        cloudSpend = [CloudSpend(at: climbNow.addingTimeInterval(-86400), from: climbNow.addingTimeInterval(-90000),
+                                 seen: climbNow.addingTimeInterval(-86400), session: "synthetic-cloud", title: "Docs pass",
+                                 cost: 25, model: nil)]
+        recompute()
+        let climb = history().weekSeries
+        let twoDaysIn = climb.first { $0.at >= climbStart.addingTimeInterval(2 * 86400) }?.pct ?? -1
+        expect(abs(twoDaysIn - 15) < 1 && abs((climb.last?.pct ?? -1) - 40) < 0.5,
+               "History's week climb left out the cloud sessions (\(Int(twoDaysIn))% two days in, not 15%)")
+        cloudSpend = heldSpend
+        now = mark
+        clock = { now }
+
         cloudChecks(mark: mark, turn: turn, setUp: setUp, expect: expect)
         signInChecks(mark: mark, turn: turn, setUp: setUp, expect: expect)
+        secondPassChecks(mark: mark, turn: turn, setUp: setUp, expect: expect)
 
-        report.lines.append("6. Synthetic: \(ran) checks (early-reset pace and chart, lapsed windows, probe gate, usage report resets, no 5-hour limit, the weekly cap warning, Fable alerts, the cap warning shared in state.json, a row's own model, the credits pace, Fable after a rollover, a probe overtaken by the statusline, cloud sessions, every listing read to its end, cloud spend in Today, the day bars and the Fable line, cloud sessions in Burning now and By model, a sessions list that stopped answering, a cost that fell, advisor calls, the sign-in's end, its notice and alerts, and the Sign in again button with a stand-in command).")
+        report.lines.append("6. Synthetic: \(ran) checks (early-reset pace and chart, lapsed windows, probe gate, usage report resets, no 5-hour limit, the weekly cap warning, Fable alerts, the cap warning shared in state.json, a row's own model, the credits pace, Fable after a rollover, a probe overtaken by the statusline, fast mode prices, History's week climb with the cloud, cloud sessions, every listing read to its end, cloud spend in Today, the day bars and the Fable line, cloud sessions in Burning now and By model, a sessions list that stopped answering, a cost that fell, advisor calls, the sign-in's end, its notice and alerts, the Sign in again button with a stand-in command, the burn-rate dial (its rate, its busiest quarter-hour, the cloud burning alone and the cloud not read), a signed-out week with an old reading (its card, the Fable card and the menu bar's ~), a failed probe in plain words (the footer and the stalled-readings alert), Sync with no 5-hour limit, cloud spend in the 7-day pace and in History's window peaks, and the clocks after a locale change).")
     }
 
     /// Cloud sessions (v0.9.26): how the sessions list is booked, and what the booked spend does to the
@@ -1384,6 +1420,7 @@ extension Meter {
         cloudPagingChecks(t0: t0, expect: expect)
         cloudTodayChecks(t0: t0, expect: expect)
         cloudNowChecks(t0: t0, expect: expect)
+        burnDialChecks(t0: t0, expect: expect)
     }
 
     /// 1.3: every listing is read to its end. The list is ordered newest-created first and was read 50 rows
@@ -1551,6 +1588,96 @@ extension Meter {
         expect(f?.cloud == false && near(f?.weekCost, 4) && f?.weekCloud == 0 && near(f?.todayCost, 4)
                && line == "This Mac: ~4% of the week ($4.00)",
                "with Cloud sessions off, the Fable line reads \"\(line ?? "nothing")\"")
+    }
+
+    /// 1.5: the burn-rate dial (`Meter.burnRate`, `BurnRate`). The last 15 minutes as a rate, this Mac and the
+    /// cloud sessions together; tokens for this Mac alone (the sessions list has none); a full dial is the busiest
+    /// whole quarter-hour of the last 7 days, which the quarter now under way isn't part of; and a cloud that
+    /// burns alone, or isn't read, never leaves the dial looking idle without saying why.
+    private func burnDialChecks(t0: Date, expect: (Bool, String) -> Void) {
+        func near(_ a: Double?, _ b: Double, within: Double = 0.01) -> Bool { a.map { abs($0 - b) < within } ?? false }
+        // Ten minutes into a quarter-hour on the clock.
+        let quarter = Date(timeIntervalSince1970: (t0.timeIntervalSince1970 / 900).rounded(.down) * 900)
+        let now = quarter.addingTimeInterval(600)
+        let resets = now.addingTimeInterval(3 * 86400)
+        func turn(_ key: String, at: TimeInterval, output: Int) -> Turn {
+            Turn(key: "synthetic-dial-\(key)", at: now.addingTimeInterval(at), project: "synthetic", model: "claude-sonnet-4-5",
+                 session: "synthetic", input: 0, output: output, cacheRead: 0, write5m: 0, write1h: 0, fast: false)
+        }
+        func entry(_ session: String, _ cost: Double, from: Date, at: Date) -> CloudSpend {
+            CloudSpend(at: at, from: from, seen: at, session: session, title: "Thread \(session)", cost: cost, model: "claude-opus-5-5")
+        }
+        // This Mac (Sonnet 4.5, $15 a million output tokens): $75 eight days ago, outside the 7 days; $15 in the
+        // quarter that ended an hour before this one began; $1.50 two minutes ago.
+        let old = turn("old", at: -8 * 86400, output: 5_000_000)
+        let busy = turn("busy", at: quarter.addingTimeInterval(-3900).timeIntervalSince(now), output: 1_000_000)
+        let recent = turn("recent", at: -120, output: 100_000)
+        // The cloud, sorted by when each was booked: $20 spread evenly over the busy quarter and the one before
+        // it ($10 each, so the busy quarter holds $25: $100/hr); $12 inside one quarter of its own ($48/hr);
+        // $3 inside the last ten minutes.
+        let cloud = [entry("c", 20, from: quarter.addingTimeInterval(-5400), at: quarter.addingTimeInterval(-3600)),
+                     entry("b", 12, from: quarter.addingTimeInterval(-1800), at: quarter.addingTimeInterval(-900)),
+                     entry("a", 3, from: now.addingTimeInterval(-600), at: now.addingTimeInterval(-300))]
+        func setUp(_ made: [Turn], _ spend: [CloudSpend], readAgo: TimeInterval? = 60) {
+            clock = { now }
+            turns = made
+            var state = PersistedState()
+            state.lastExact = ExactReading(at: now.addingTimeInterval(-60), source: "probe",
+                                           weekly: Window(pct: 40, resetsAt: resets, at: now.addingTimeInterval(-60)))
+            state.calibration.capWeek = 100
+            state.fiveHourGoneSince = now.addingTimeInterval(-86400)
+            store.state = state
+            cloudSpend = spend
+            cloudKnown = readAgo != nil
+            cloudReadAt = readAgo.map { now.addingTimeInterval(-$0) }
+            recompute()
+        }
+
+        // $1.50 here and $3 in the cloud in 15 minutes: $18/hr, $12 of it cloud, 18% of the week an hour at a
+        // $100 cap; 100k tokens in 15 minutes on this Mac. A full dial is the busy quarter's $100/hr.
+        setUp([old, busy, recent], cloud)
+        var r = snapshot.burnRate
+        expect(near(r.perHour, 18) && near(r.cloudPerHour, 12) && near(r.macPerHour, 6) && near(r.pctPerHour, 18)
+               && near(r.macTokensPerMinute, 100_000.0 / 15, within: 1),
+               "the dial's rate is $\(r.perHour)/hr ($\(r.cloudPerHour) cloud, \(r.macTokensPerMinute) tok/min), not $18/hr ($12 cloud, 6,667 tok/min)")
+        expect(near(r.peakPerHour, 100),
+               "the busiest quarter-hour of the last 7 days is $\(r.peakPerHour)/hr, not $100/hr")
+        expect(near(r.fullPerHour, 100) && near(r.fraction, 0.18) && !r.atFloor && r.cloud == .counted,
+               "the needle is at \(r.fraction) of $\(r.fullPerHour)/hr, not 0.18 of $100/hr")
+        // Tokens are named as this Mac's and the cloud's part is dollars: no token count is made up for the cloud.
+        expect(BurnWords.parts(r) == "\(BurnWords.tokens(r.macTokensPerMinute)) tok/min this Mac · \(Fmt.dollars(12))/hr cloud",
+               "the dial's line reads \"\(BurnWords.parts(r))\"")
+
+        // Busier right now than any quarter of the week ($30 more a minute ago, $138/hr): the needle is at the
+        // end and a full dial is this rate; the quarter under way still isn't the week's busiest.
+        setUp([old, busy, recent, turn("burst", at: -60, output: 2_000_000)], cloud)
+        r = snapshot.burnRate
+        expect(near(r.perHour, 138) && near(r.peakPerHour, 100) && near(r.fullPerHour, 138) && near(r.fraction, 1),
+               "a rate over the week's busiest ($\(r.perHour)/hr against $\(r.peakPerHour)/hr) leaves the needle at \(r.fraction)")
+
+        // The cloud burning alone: the needle is off its rest and the line says where the burn is.
+        setUp([old, busy], cloud)
+        r = snapshot.burnRate
+        expect(near(r.perHour, 12) && r.macTokensPerMinute == 0 && near(r.fraction, 0.12) && !BurnWords.quiet(r)
+               && BurnWords.parts(r) == "\(Fmt.dollars(12))/hr cloud · this Mac quiet",
+               "with only the cloud burning the dial reads \(r.fraction), \"\(BurnWords.parts(r))\"")
+
+        // The sessions list not answering for three hours: said on the dial, not shown as a cloud at rest.
+        setUp([old, busy, recent], Array(cloud.prefix(2)), readAgo: 3 * 3600)
+        r = snapshot.burnRate
+        expect(r.cloud == .notRead && BurnWords.parts(r).hasSuffix("this Mac · cloud not read"),
+               "with the cloud not read the dial reads \"\(BurnWords.parts(r))\"")
+        expect(BurnRate.Cloud.state(on: false, known: true, gap: false) == .off
+               && BurnRate.Cloud.state(on: true, known: false, gap: false) == .notRead
+               && BurnRate.Cloud.state(on: true, known: true, gap: true) == .notRead,
+               "the dial's cloud state is wrong for the setting off, a list never read or one that stopped answering")
+
+        // Nothing in the last 7 days: the needle at rest, a full dial at its floor, and said so.
+        setUp([old], [])
+        r = snapshot.burnRate
+        expect(r.perHour == 0 && r.fraction == 0 && r.atFloor && r.fullPerHour == BurnRate.floorPerHour && BurnWords.quiet(r)
+               && BurnWords.parts(r) == "Nothing in the last 15 minutes",
+               "an idle week's dial isn't at rest on its floor (\(r.fraction) of $\(r.fullPerHour)/hr, \"\(BurnWords.parts(r))\")")
     }
 
     /// 1.4: what the meter does when most of the day is in the cloud and it can't say so. Cloud sessions whose
@@ -1737,8 +1864,14 @@ extension Meter {
 
         // Ended a day ago, by the record's word alone (no probe has failed: none runs with no window open). The
         // red notice says since when and what to run; the weekly card, its last reading two days old, shows no
-        // guess; one alert, and not again on the next tick.
-        setUp(now, [turn(now.addingTimeInterval(-3600), 10_000)],
+        // guess; one alert, and not again on the next tick. $1.50 spent here since that reading (1.5 points of
+        // the $100 cap) makes the card an estimate by this case's own turns: with $0.15 it was one only through
+        // the cloud spend the checks before it had left in the meter, and 1.5's dial checks, which now run last
+        // and leave none, turned it into a FAIL on a meter that was fine.
+        cloudSpend = []
+        cloudKnown = false
+        cloudReadAt = nil
+        setUp(now, [turn(now.addingTimeInterval(-3600), 100_000)],
               ExactReading(at: now.addingTimeInterval(-2 * day), source: "probe",
                            weekly: Window(pct: 40, resetsAt: now.addingTimeInterval(3 * day), at: now.addingTimeInterval(-2 * day))),
               nil, 100)
@@ -1826,6 +1959,210 @@ extension Meter {
         store.state.probeError = "Claude Code is signed out; run claude /login"
         takeSignIn(signedIn(28 * day), at: now)
         expect(store.state.probeError == nil, "an early new sign-in (a later end date) wasn't taken as one")
+    }
+
+    /// 1.5, the second pass (what Vinnie said yes to on Dec 17). Signed out, the week's card shows no reading once
+    /// its last one is a day old, even with next to nothing spent here since (it still counted as exact); so does
+    /// the Fable card, and the menu bar's % gets a "~" (the third pass, on his "Implement all changes and
+    /// recommendations"). A failed probe is said in plain words in the footer and in the stalled-readings alert
+    /// while the probe's own text stays what is saved and matched. With
+    /// no 5-hour limit Sync may always probe; the meter's own probes still wait for use. The 7-day pace's tail and
+    /// History's window peaks count the cloud sessions, as the caps they are divided by do. And the clocks'
+    /// formatters are made again once macOS says the locale changed.
+    private func secondPassChecks(mark: Date, turn: (Date, Int) -> Turn,
+                                  setUp: (Date, [Turn], ExactReading?, Double?, Double?) -> Void,
+                                  expect: (Bool, String) -> Void) {
+        func near(_ a: Double?, _ b: Double, within: Double = 0.01) -> Bool { a.map { abs($0 - b) < within } ?? false }
+        let now = mark.addingTimeInterval(20 * 86400)
+        let day = 86400.0
+        func week(_ pct: Double, read ago: TimeInterval, resetsIn: TimeInterval = 3 * 86400) -> ExactReading {
+            ExactReading(at: now.addingTimeInterval(-ago), source: "probe",
+                         weekly: Window(pct: pct, resetsAt: now.addingTimeInterval(resetsIn), at: now.addingTimeInterval(-ago)))
+        }
+        func cloud(_ cost: Double, from: Date, at: Date) -> CloudSpend {
+            CloudSpend(at: at, from: from, seen: at, session: "synthetic-second", title: "Second pass", cost: cost, model: nil)
+        }
+        defer { historyOverride = nil }
+        cloudSpend = []
+        cloudKnown = false
+        cloudReadAt = nil
+
+        // Signed in, a reading two days old with $0.15 spent here since (0.15 points of a $100 cap) is shown as it
+        // is: still exact. Signed out, the same card shows no reading: the meter can't know what the week has
+        // moved by elsewhere. 1.4 blanked it only once enough was spent here to make it an estimate.
+        setUp(now, [turn(now.addingTimeInterval(-3600), 10_000)], week(40, read: 2 * day), nil, 100)
+        recompute()
+        expect(snapshot.weekly?.exact == true && snapshot.weekly?.blind != true,
+               "signed in, a two-day-old weekly reading with $0.15 spent since isn't shown as exact")
+        takeSignIn(.init(signedIn: false, ends: now.addingTimeInterval(-day), ended: "time_limit"), at: now)
+        expect(snapshot.signIn.phase == .out && snapshot.weekly?.blind == true,
+               "signed out, a two-day-old weekly reading with next to nothing spent here since still shows as a reading")
+        // One from two hours ago still shows.
+        setUp(now, [], week(40, read: 7200), nil, 100)
+        takeSignIn(.init(signedIn: false, ends: now.addingTimeInterval(-day), ended: "time_limit"), at: now)
+        expect(snapshot.signIn.phase == .out && snapshot.weekly?.blind != true && snapshot.weekly?.pct == 40,
+               "signed out, a weekly reading two hours old was blanked")
+
+        // The same week on a plan with no 5-hour limit, with a Fable limit read as long ago. Signed in, the title is
+        // the reading as it is and the Fable card shows its own. Signed out, the title's % gets the "~" of a
+        // number that isn't current (the card under it says there is no reading), and the Fable card blanks by
+        // the weekly card's rule; a Fable reading two hours old still shows.
+        let signedOut = Credentials.Status(signedIn: false, ends: now.addingTimeInterval(-day), ended: "time_limit")
+        func fableRead(_ ago: TimeInterval) -> Window {
+            Window(pct: 3, resetsAt: now.addingTimeInterval(3 * day), at: now.addingTimeInterval(-ago))
+        }
+        setUp(now, [turn(now.addingTimeInterval(-3600), 10_000)], week(40, read: 2 * day), nil, 100)
+        store.state.fiveHourGoneSince = now.addingTimeInterval(-10 * day)
+        store.state.fable = fableRead(2 * day)
+        recompute()
+        expect(noFiveHourLimit && snapshot.menuTitle == "40% · 3d0h" && snapshot.fable?.limit?.pct == 3 && snapshot.fable?.limit?.blind != true,
+               "signed in, a two-day-old week reads \"\(snapshot.menuTitle)\" in the menu bar, or its Fable card is blank")
+        takeSignIn(signedOut, at: now)
+        let blindWeekTitle = snapshot.menuTitle
+        expect(snapshot.weekly?.blind == true && blindWeekTitle == "~40% · 3d0h",
+               "signed out with a two-day-old weekly reading, the menu bar reads \"\(snapshot.menuTitle)\", not \"~40% · 3d0h\"")
+        expect(snapshot.fable?.limit?.blind == true && snapshot.fable?.limit?.pct == 3,
+               "signed out, a Fable reading two days old still shows as a reading beside a weekly card with none")
+        setUp(now, [], week(40, read: 2 * day), nil, 100)
+        store.state.fiveHourGoneSince = now.addingTimeInterval(-10 * day)
+        store.state.fable = fableRead(7200)
+        takeSignIn(signedOut, at: now)
+        expect(snapshot.signIn.phase == .out && snapshot.fable?.limit?.blind != true && snapshot.fable?.limit?.pct == 3,
+               "signed out, a Fable reading two hours old was blanked")
+        // With a 5-hour limit: a 5-hour reading 15 minutes old with nothing spent since (still exact) and a
+        // two-day-old week. Signed out both cards are blank, so whichever of the two the title shows (the
+        // "Weekly % in menu bar" setting, left as it is) has the "~", and VoiceOver says "about".
+        let both = ExactReading(at: now.addingTimeInterval(-900), source: "probe",
+                                fiveHour: Window(pct: 40, resetsAt: now.addingTimeInterval(7200), at: now.addingTimeInterval(-900)),
+                                weekly: Window(pct: 20, resetsAt: now.addingTimeInterval(3 * day), at: now.addingTimeInterval(-2 * day)))
+        setUp(now, [], both, 30, 100)
+        takeSignIn(signedOut, at: now)
+        let blindTitle = snapshot.menuTitle
+        expect(snapshot.fiveHour?.blind == true && snapshot.weekly?.blind == true
+               && (showWeeklyInTitle ? blindTitle.hasSuffix(" wk ~20%") : blindTitle.hasPrefix("~40%"))
+               && MenuBar.spoken(snapshot).contains("about 40%"),
+               "signed out with both cards blank, the menu bar reads \"\(blindTitle)\" (\(MenuBar.spoken(snapshot))) as if exact")
+        // The two titles the meter just made, and every shape a title takes with the "~" at its widest (typed out
+        // here, put through the same `fittingTitle` the meter uses), inside the 140 pt beside the notch. The clock
+        // is the real formatter's (its space before AM is a narrow one).
+        let wideClock = Fmt.periodClock(Date(timeIntervalSince1970: 1_000_000_000 + 10 * 3600 + 49 * 60))
+        let wideDay = Fmt.periodDayClock(Date(timeIntervalSince1970: 1_000_000_000 + 10 * 3600 + 49 * 60))
+        let shapes = [blindWeekTitle, blindTitle, "~100% · 6d23h", "~100% · 4h59m", "~100%",
+                      Fmt.fittingTitle(["~99% · cap \(wideDay)", "~99% · \(wideDay)"]),
+                      Fmt.fittingTitle(["~99% · cap \(wideClock)", "~99% · \(wideClock)"]),
+                      Fmt.fittingTitle(["~99% · cap \(wideClock)", "~99% · \(wideClock)", "~99%"]),
+                      Fmt.fittingTitle(["cap \(wideClock) wk ~100%", "\(wideClock) wk ~100%", "~99% wk ~100%"]),
+                      Fmt.fittingTitle(["4h59m wk ~100%", "~100% wk ~100%"]), "~100% wk ~100%"]
+        let tooWide = shapes.filter { Fmt.titleWidth($0) > Fmt.titleTextBudget }
+        expect(tooWide.isEmpty, "a menu bar title with the \"~\" is wider than \(Int(Fmt.titleTextBudget)) pt: \(tooWide.joined(separator: ", "))")
+
+        // A failed probe. The words saved in state.json (and matched by `needsYou`) are the probe's own, spelled
+        // out here so a rewording of them fails; the footer says it plainly, with when the next try is under it.
+        setUp(now, [], week(40, read: 60), nil, 100)
+        store.state.probeError = "Claude Code CLI not found"
+        store.state.probeRetryAt = now.addingTimeInterval(300)
+        recompute()
+        expect(Probe.notFound == "Claude Code CLI not found" && Probe.needsYou(Probe.notFound) && !Probe.isSignedOut(Probe.notFound),
+               "the probe's own words for a missing Claude Code changed, or stopped counting as one only you can fix")
+        var said = snapshot.probeStatus ?? ""
+        expect(said.hasPrefix("Claude Code wasn't found on this Mac. Install it, then press Sync.\nTries again at ")
+               && !said.contains("CLI") && !said.contains("Probe failed") && store.state.probeError == "Claude Code CLI not found",
+               "with Claude Code missing the footer reads \"\(said)\", or the saved text changed")
+        expect(snapshot.probeBlocked == "Claude Code wasn't found, so none can be taken.",
+               "with Claude Code missing, the card waiting for a reading still says one comes with the next message")
+        // "Install it, then press Sync": with a 5-hour limit and no window open Sync runs only the usage report,
+        // and that answering (Claude Code is there now) has to clear the line. An offline error is not its to clear.
+        usageAnswered()
+        recompute()
+        expect(store.state.probeError == nil && snapshot.probeStatus == nil && snapshot.probeBlocked == nil,
+               "the usage report answered, and the footer still says Claude Code wasn't found")
+        store.state.probeError = Probe.noAnswer
+        store.state.probeRetryAt = now.addingTimeInterval(300)
+        usageAnswered()
+        expect(store.state.probeError == Probe.noAnswer, "the usage report answering cleared a probe that got no answer")
+        // One the next try may get past blocks nothing; one in Claude Code's own words is passed on as said.
+        recompute()
+        said = snapshot.probeStatus ?? ""
+        expect(snapshot.probeBlocked == nil && said.hasPrefix("Claude Code didn't answer within a minute. This Mac may be offline.\n"),
+               "a probe that got no answer reads \"\(said)\"")
+        store.state.probeError = "API Error: 529 overloaded"
+        store.state.probeRetryAt = now.addingTimeInterval(-60)
+        recompute()
+        expect(snapshot.probeStatus == "No exact reading. Claude Code said: API Error: 529 overloaded\nTries again with your next message.",
+               "a probe failure in Claude Code's own words reads \"\(snapshot.probeStatus ?? "")\"")
+        // The stalled-readings alert says the failure the way the footer does, not in the probe's own text. Where
+        // those words already say what to do, "Try Sync" isn't added; with no failure it reads as it always did.
+        let since = now.addingTimeInterval(-2 * 3600)
+        let none = "None since \(Fmt.when(since)), so it's estimating."
+        let trySync = "Try Sync; if that fails too, a Claude Code update may have changed what it reads."
+        var alert = Notifier.stalledBody(since: since, probeError: Probe.notFound)
+        expect(alert == "\(none) Claude Code wasn't found on this Mac. Install it, then press Sync."
+               && !alert.contains("CLI") && !alert.contains("The probe says"),
+               "with Claude Code missing the stalled-readings alert reads \"\(alert)\"")
+        alert = Notifier.stalledBody(since: since, probeError: "API Error: 529 overloaded")
+        expect(alert == "\(none) Claude Code said: API Error: 529 overloaded. \(trySync)"
+               && Notifier.stalledBody(since: since, probeError: "API Error: 529 overloaded.\r") == alert,
+               "the stalled-readings alert for a failure in Claude Code's own words reads \"\(alert)\"")
+        expect(Notifier.stalledBody(since: since, probeError: Probe.noAnswer)
+                   == "\(none) Claude Code didn't answer within a minute. This Mac may be offline. \(trySync)"
+               && Notifier.stalledBody(since: since, probeError: nil) == "\(none) \(trySync)",
+               "the stalled-readings alert with no answer, or with no failure, changed its words")
+
+        // No 5-hour limit, nothing used here or in the cloud for six hours: the meter's own probes wait (there is
+        // nothing new to measure), but Sync takes a reading, since a probe opens no window on such a plan. With a
+        // 5-hour limit and no window open, not even Sync: it would open one.
+        setUp(now, [turn(now.addingTimeInterval(-6 * 3600), 10_000)], week(40, read: 6 * 3600), nil, 100)
+        store.state.fiveHourGoneSince = now.addingTimeInterval(-day)
+        expect(noFiveHourLimit && !windowOpen(now) && !mayProbe(now, forced: false),
+               "with no 5-hour limit and nothing used for six hours, the meter's own probes would run")
+        expect(mayProbe(now, forced: true), "with no 5-hour limit, Sync takes no reading unless something was used in the last 10 minutes")
+        store.state.fiveHourGoneSince = nil
+        expect(!mayProbe(now, forced: true) && !mayProbe(now, forced: false),
+               "with a 5-hour limit and no window open, a probe would run and open one")
+
+        // The 7-day pace. Last week's final reading was 40%, four days ago, two days before its reset; $20 of cloud
+        // work followed in that week (20 points of a $100 cap) and nothing on this Mac. This week reads 10%. Used in
+        // four days: those 20 points and this week's 10, so 7.5 a day. From this Mac's logs alone it was 2.5.
+        historyOverride = [ExactReading(at: now.addingTimeInterval(-4 * day), source: "probe",
+                                        weekly: Window(pct: 40, resetsAt: now.addingTimeInterval(-2 * day), at: now.addingTimeInterval(-4 * day))),
+                           week(10, read: 3600, resetsIn: 5 * day)]
+        setUp(now, [], week(10, read: 3600, resetsIn: 5 * day), nil, 100)
+        cloudSpend = [cloud(20, from: now.addingTimeInterval(-3 * day), at: now.addingTimeInterval(-2.5 * day))]
+        cloudKnown = true
+        recompute()
+        expect(near(snapshot.weekly?.averagePerDay, 7.5),
+               "the 7-day pace is \(snapshot.weekly?.averagePerDay ?? -1)% a day, not 7.5: the cloud work at the end of last week isn't in it")
+
+        // History's 5-hour windows ($30 cap). A window opened three hours ago by $1.50 here, with $13.50 of cloud
+        // work inside it and no reading: it peaks at 50%, not this Mac's 5%.
+        let opened = Date(timeIntervalSince1970: (now.timeIntervalSince1970 / 600).rounded(.down) * 600).addingTimeInterval(-3 * 3600)
+        let later = opened.addingTimeInterval(3 * 3600)
+        historyOverride = []
+        setUp(later, [turn(opened, 100_000)], nil, 30, nil)
+        cloudSpend = [cloud(13.5, from: opened.addingTimeInterval(600), at: opened.addingTimeInterval(1800))]
+        var windows = history().windows
+        expect(windows.count == 1 && near(windows.first?.peak, 50) && windows.first?.exact == false,
+               "a 5-hour window with $13.50 of cloud work in it peaks at \(windows.first?.peak ?? -1)% in History, not 50%")
+        // The same window read at 20% an hour in ($15 behind it, so $0.75 a point), then $7.50 more in the cloud:
+        // 30%. From this Mac's $1.50 alone the reading's own rate was $0.075 a point, and nothing came after it.
+        historyOverride = [ExactReading(at: opened.addingTimeInterval(3600), source: "probe",
+                                        fiveHour: Window(pct: 20, resetsAt: opened.addingTimeInterval(5 * 3600), at: opened.addingTimeInterval(3600)))]
+        cloudSpend.append(cloud(7.5, from: opened.addingTimeInterval(2 * 3600), at: opened.addingTimeInterval(2.5 * 3600)))
+        windows = history().windows
+        expect(windows.count == 1 && near(windows.first?.peak, 30) && windows.first?.exact == true,
+               "a 5-hour window read at 20%, then $7.50 of cloud work, peaks at \(windows.first?.peak ?? -1)% in History, not 30%")
+        historyOverride = nil
+        cloudSpend = []
+        cloudKnown = false
+
+        // The clocks. A formatter keeps the pattern it was made with, so after macOS says the locale changed (the
+        // region, the 12/24-hour clock) each is made again at its next use: one more made, the same words here.
+        let before = Fmt.when(now)
+        let builds = Fmt.formatterBuilds
+        NotificationCenter.default.post(name: NSLocale.currentLocaleDidChangeNotification, object: nil)
+        let after = Fmt.when(now)
+        expect(after == before && Fmt.formatterBuilds == builds + 1,
+               "after a locale change the clocks' formatters weren't made again (\(Fmt.formatterBuilds - builds) made)")
     }
 
     /// The history log saves each reading as the meter held it, windows carried over from earlier

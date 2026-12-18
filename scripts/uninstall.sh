@@ -42,8 +42,16 @@ if os.path.exists(path):
         print("statusline entry: runs the tap alongside something else; left for you to edit")
 EOF
 
+# The last two are macOS's own folders for the app's bundle id (made for it, not by it): only this app's.
 rm -rf "$APP" \
   "$HOME/Library/Application Support/ClaudeMeter" \
-  "$HOME/Library/Caches/ClaudeMeter"
+  "$HOME/Library/Caches/ClaudeMeter" \
+  "$HOME/Library/Caches/local.vinnie.ClaudeMeter" \
+  "$HOME/Library/HTTPStorages/local.vinnie.ClaudeMeter"
 defaults delete local.vinnie.ClaudeMeter 2>/dev/null || true
 echo "Claude Meter removed."
+# You add the Console key yourself (Help shows how), so it is yours to keep or remove.
+if security find-generic-password -s "Claude Meter Console key" >/dev/null 2>&1; then
+  echo "Left in your keychain: \"Claude Meter Console key\". Remove it with:"
+  echo "  security delete-generic-password -s \"Claude Meter Console key\""
+fi

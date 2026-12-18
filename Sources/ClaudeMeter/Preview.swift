@@ -1,7 +1,8 @@
 import AppKit
 import SwiftUI
 
-/// `ClaudeMeter --render out.png [--dark] [--history | --help-page] [--fixture name]`: one synchronous pass over
+/// `ClaudeMeter --render out.png [--dark] [--history | --help-page] [--fixture name]` (flags checked in `Main`):
+/// one synchronous pass over
 /// the logs (or a made-up state from `Fixtures`), then the popover or History drawn offscreen to a
 /// PNG and the menu bar title printed. For checking the UI without screen-recording access. No
 /// timers, notifications, or network.
@@ -12,6 +13,11 @@ enum Preview {
     static func render(to path: String, dark: Bool, history: Bool = false, help: Bool = false,
                        fixture name: String? = nil) -> Bool {
         _ = NSApplication.shared
+        // A History fixture is drawn with the plan it is about ("your plan" on its cards): the picker and Value this
+        // week read the meter's setting, and said Max over a fixture made for Ultra. The argument domain is never saved.
+        if history, let name, let plan = Fixtures.history(name)?.plans.first(where: \.current)?.plan {
+            UserDefaults.standard.setVolatileDomain(["plan": plan.rawValue], forName: UserDefaults.argumentDomain)
+        }
         let meter = Meter()
         let content: AnyView
         if help {
@@ -21,21 +27,21 @@ enum Preview {
             // A made-up state: no logs read.
             if history {
                 guard let h = Fixtures.history(name) else {
-                    print("unknown History fixture \(name); one of: \(Fixtures.history.joined(separator: ", "))")
-                    return false
+                    return fail("unknown History fixture \(name); one of: \(Fixtures.history.joined(separator: ", "))")
                 }
                 content = AnyView(HistoryView(meter: meter, fixture: h, scrolls: false, signInFixture: Fixtures.historySignIn(name) ?? SignInView()))
             } else {
                 guard let f = Fixtures.popover(name) else {
-                    print("unknown fixture \(name); one of: \(Fixtures.popover.joined(separator: ", "))")
-                    return false
+                    return fail("unknown fixture \(name); one of: \(Fixtures.popover.joined(separator: ", "))")
                 }
                 // The argument domain is never saved, so the real setting is left alone.
                 UserDefaults.standard.setVolatileDomain(["weekScope": f.weekScope, "dropdownTab": f.tab],
                                                         forName: UserDefaults.argumentDomain)
                 meter.notice = f.notice
+                meter.hotkeyNotice = f.hotkeyNotice
+                meter.loginError = f.loginError
                 print("menu bar: \(f.snapshot.menuTitle)")
-                content = AnyView(PopoverView(meter: meter, fixture: f.snapshot))
+                content = AnyView(PopoverView(meter: meter, fixture: Fixtures.withBurnRate(f.snapshot)))
             }
         } else {
             meter.loadOnce()
@@ -51,22 +57,21 @@ enum Preview {
         window.setContentSize(host.fittingSize)
         RunLoop.main.run(until: Date().addingTimeInterval(0.5)) // let SwiftUI lay out and draw
 
-        guard let rep = host.bitmapImageRepForCachingDisplay(in: host.bounds) else {
-            print("could not draw the view")
-            return false
-        }
+        guard let rep = host.bitmapImageRepForCachingDisplay(in: host.bounds) else { return fail("could not draw the view") }
         host.cacheDisplay(in: host.bounds, to: rep)
-        guard let png = rep.representation(using: .png, properties: [:]) else {
-            print("could not encode the picture")
-            return false
-        }
+        guard let png = rep.representation(using: .png, properties: [:]) else { return fail("could not encode the picture") }
         do {
             try png.write(to: URL(fileURLWithPath: path))
         } catch {
-            print("could not write \(path): \(error.localizedDescription)")
-            return false
+            return fail("could not write \(path): \(error.localizedDescription)")
         }
         print("wrote \(path)")
         return true
+    }
+
+    /// Why it failed, on stderr: `scripts/render-all.sh` throws stdout away, and would otherwise say only that it failed.
+    private static func fail(_ why: String) -> Bool {
+        FileHandle.standardError.write(Data((why + "\n").utf8))
+        return false
     }
 }

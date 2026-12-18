@@ -139,6 +139,39 @@ By model with cloud, "cloud not read" wording when the list stops answering, adv
 `signedout`. The meter must never read out, store, refresh or mint the sign-in token, and never be built to get
 around the month (no one-year token): both were ruled out that day. Done in 1.4. Scope is back to bug elimination.
 
+Exception (2026-12-17, asked for by the user: "spin up a thread for each tool and do a /anthropic-skills:fable-revamp
+for it"; the revamp's brief: "Revamp, polish and improve the whole tool while keeping its core feel and purpose"): a
+look and safety pass. Thin share bars under row text, a label column on the pace and budget lines, "Today  This week"
+as two words, the footer's fixed line moved to a tooltip; History with one summary line per section, Plan fit in
+words and a four-line footnote; matching menus and ⌘W; damaged saved files kept, never written over, with
+`state.backup.json` to fall back on; unknown flags exit 2; the Credits tab red again; Help, README and HANDOFF
+rewritten for what the meter does now. Done in 1.5. Scope is back to bug elimination.
+
+Exception (2026-12-17, asked for by the user: "are you able to add a meter/dial thing like the vitals dials to the
+claude meter drop down menu that shows your current burn rate of tokens?"): a burn-rate dial drawn like the Vitals
+dials (`BurnDial.swift`, `Meter.burnRate`), look a, in the header of the Burning now card, which is now always there.
+The needle is the last 15 minutes in dollars an hour, this Mac and cloud sessions together, because cloud sessions
+have no token counts (dollars only); tokens a minute are shown and named as this Mac's. A full dial is the busiest
+quarter-hour of the last 7 days (never under $20/hr). Two other looks (b, c) and a render-only `--dial` switch were
+drawn for him to choose from and taken out once he kept a. A synthetic
+replay check covers its rate, its busiest quarter-hour, the cloud burning alone and the cloud not read. Done in 1.5.
+Scope is back to bug elimination.
+
+Exception (2026-12-17, asked for by the user: "Go with all recommendations", for the list the 1.5 revamp left him):
+signed out, a weekly card whose reading is a day old shows no reading; a failed probe's footer line in plain words
+with what to do (`Probe.plain`, display only: the text in `state.json` and matched in code stays); with no 5-hour
+limit Sync always takes a reading (`Meter.mayProbe`; the meter's own probes stay gated); cloud spend in the 7-day
+pace's tail and History's 5-hour peaks; clock formatters remade when the 12/24-hour or region setting changes.
+He said no to red History windows, a visible "Exact within a minute" footer line and renames. Done in 1.5. Scope
+is back to bug elimination.
+
+Exception (2026-12-17, asked for by the user: "Implement all changes and recommendations and ship it", for the four
+leftovers of that second pass): signed out over a blank card, the menu bar's % gets a "~" ("~40% · 3d0h"; nothing
+else in the title changed); the Fable card blanks by the weekly card's rule (signed out, its reading over a day
+old); the stalled-readings notification says a failed probe in the footer's plain words (`Notifier.stalledBody`;
+the saved text and the alert's key stay). History while signed out was left as it is. Done in 1.5. Scope is back
+to bug elimination.
+
 Before calling a fix done, run `./scripts/replay.sh` and confirm PASS. It replays the real history
 log and transcripts through the working tree (read-only) and checks window openings, the probe
 gate, duplicate alerts and accuracy. If a fix guards something the replay doesn't cover, say so.
@@ -187,3 +220,10 @@ word "cap" when the title would be wider ("~99% · cap Wed 10:49 AM" is 163 pt, 
 - The replay's weekly floor counted days of span between readings; after a long sign-out a handful of drop-in readings span days and can be checked three times, so it FAILed on 1.3 and 1.4 alike ("only 3 weekly accuracy checks, need 21"). A floor has to follow what could be checked, not the calendar (Dec 9).
 - A replay FAIL "weekly estimates grew 0.60× what the readings measured (a wrong cap)" on Dec 14 was no wrong cap: from 8:30 to 9:00 PM the week rose 7 points beside $2 of spend this Mac and the sessions list could see (the week ran $10 to $23 a point; 10 points that hour for $50). Lay the week out in 3-hour steps (points against visible dollars) before touching the cap: one outlier step is use the meter can't see (Cowork was 17% of that week), and the replay now sets such checks aside and says so. 1.3 failed the same way.
 - "Wrong model colours" (Nov 10: orange Sonnet mascots on threads Vinnie knew as Fable) was the meter being right: a cloud thread on Fable starts a Remote Control session on this Mac with no model, and it takes the Mac's default (Sonnet 5.5). Check `requestedModel` and `message.model` in the session's transcript before blaming the row; `~/.claude/sessions/*.json` records no model.
+- A share drawn as a block behind a row's text reads as a glitch at small values (1.4's Burning now, Today and This week); draw it as a thin bar under the words (Dec 17).
+- A failed read must never be followed by a write of what little was read: 1.4 could prune `history.jsonl` to nothing after a read that failed, and wrote an empty ledger over an unreadable `cloud.json`. Set the file aside and keep it (Dec 17).
+- A dev build (`.build/debug/ClaudeMeter`) reads its own, empty settings domain, so its live renders and `--status` showed "Max" on an Ultra account; check which defaults domain a binary reads before trusting what it says about settings (Dec 17).
+- A flag set and never read survives when the docs say what the code should do rather than what it does: the Credits tab's red (`CreditsView.alarm`) was set from v0.9.33 and never drawn, while README and Help said red. Write docs from the code and a render (Dec 17).
+- Words that tell him to press a button have to be true on every plan: 1.5's "Install it, then press Sync." did nothing with a 5-hour limit and no window open, where Sync runs only the usage report and that cleared a sign-out error alone. When a line names a control, walk what the control does in each mode (Dec 17).
+- A replay FAIL "signed out by the keychain's word, the weekly card still shows a guess" on the 1.5 tree was the test, not the meter: that synthetic case only made an estimate through cloud spend the cases before it had left in the meter, and a new case added after them (the dial's) left none. A synthetic case sets up everything it depends on itself; when one starts failing after another was added or moved, look at what the earlier one leaves behind (Dec 17).
+- When one card stops showing a reading for a reason (1.5: signed out, the weekly card after a day), every other place that shows the same kind of number has to follow the same rule in the same change: the menu bar title went on saying "40%" as if exact and the Fable card "3%, exact · 2d ago" beside a card that said there was no reading. Grep for every reader of the value before calling a display rule done (Dec 17).

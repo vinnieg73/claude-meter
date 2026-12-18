@@ -26,7 +26,8 @@ final class Notifier: NSObject, UNUserNotificationCenterDelegate {
     /// counted as sent, until it does, so an alert due while the permission prompt is still
     /// up goes out once it's answered.
     private(set) var authorized = false
-    private var authorizationCheckedAt = Date.distantPast
+    /// Uptime, not the wall clock: a clock set back would hold the next look off until it caught up.
+    private var authorizationCheckedAt = -TimeInterval.infinity
     /// Alerts handed to macOS but not yet confirmed, so the next tick doesn't send them again.
     private var pending: Set<String> = []
     /// For the replay test: each alert's key goes here instead of to macOS.
@@ -68,8 +69,9 @@ final class Notifier: NSObject, UNUserNotificationCenterDelegate {
     }
 
     private func refreshAuthorization(force: Bool = false) {
-        guard let center, force || Date().timeIntervalSince(authorizationCheckedAt) > 60 else { return }
-        authorizationCheckedAt = Date()
+        let uptime = ProcessInfo.processInfo.systemUptime
+        guard let center, force || uptime - authorizationCheckedAt > 60 else { return }
+        authorizationCheckedAt = uptime
         center.getNotificationSettings { [weak self] settings in
             let allowed = Self.allows(settings.authorizationStatus)
             Task { @MainActor in self?.authorized = allowed }
@@ -119,14 +121,16 @@ final class Notifier: NSObject, UNUserNotificationCenterDelegate {
         // Not a window nothing has measured for a while: if Anthropic reset it in between, its % is a
         // number only this Mac's spend made up (a false "weekly at 95%" went out that way on Oct 7).
         // A window lapsed since its last reading counts as stale too: nothing has measured the one open now.
-        for w in [s.fiveHour, s.weekly].compactMap({ $0 }) where !w.idle && !w.stale {
-            guard let resets = w.resetsAt else { continue }
+        // The banner names the limit in plain words; the card's own title ("Weekly · all models") made
+        // "Claude weekly · all models at 80%" (1.4). The alert's key is still the card's title, as saved.
+        for (window, name) in [(s.fiveHour, "5-hour window"), (s.weekly, "weekly limit")] {
+            guard let w = window, !w.idle, !w.stale, let resets = w.resetsAt else { continue }
             // By the whole percent shown, so a card reading "80%" has had its 80% alert. Crossing both at
             // once (a jump between readings) says so in one banner: the lower is recorded without its own.
             let due = thresholds.filter { w.pct.rounded() >= $0 }
             for t in due {
                 once(w.title, resets, "\(Int(t))", now: now,
-                     title: "Claude \(w.title.lowercased()) at \(Fmt.pct(w.pct))",
+                     title: "Claude \(name) at \(Fmt.pct(w.pct))",
                      body: "Resets \(Fmt.when(resets)), in \(Fmt.left(resets.timeIntervalSince(now))).",
                      silent: t != due.last)
             }
@@ -211,11 +215,9 @@ final class Notifier: NSObject, UNUserNotificationCenterDelegate {
         // Exact readings stopped while you work: once per last reading, so a new reading re-arms it. Not while
         // signed out: the sign-in notice above already says why, and what to do.
         if let since = s.readingsStoppedSince, signIn.phase != .out {
-            let why = s.probeError.map { " The probe says: \($0)." } ?? ""
             once("stalled", since, "0", now: now,
                  title: "Claude Meter stopped getting exact readings",
-                 body: "None since \(Fmt.when(since)), so it's estimating.\(why) Try Sync; if that fails too, "
-                     + "a Claude Code update may have changed what it reads.")
+                 body: Self.stalledBody(since: since, probeError: s.probeError))
         }
 
         // A session eating the window fast enough to look like a loop: once per session per window.
@@ -227,6 +229,22 @@ final class Notifier: NSObject, UNUserNotificationCenterDelegate {
                      body: "It used \(r.share.replacingOccurrences(of: "of the", with: "of your")) in the last 30 minutes.")
             }
         }
+    }
+
+    /// The stalled-readings alert's words. A failed probe is said as the footer says it (`Probe.plain`, 1.5), not
+    /// in the probe's own text ("The probe says: Claude Code CLI not found."). Where those words already say
+    /// what to do (Claude Code missing, or not starting), the "Try Sync" advice isn't added on top.
+    nonisolated static func stalledBody(since: Date, probeError: String?) -> String {
+        var parts = ["None since \(Fmt.when(since)), so it's estimating."]
+        if let error = probeError {
+            // Claude Code's own words can end in a line break (CRLF output): the full stop goes after the words.
+            let said = Probe.plain(error, lead: "").trimmingCharacters(in: .whitespacesAndNewlines)
+            parts.append(said.last.map { ".!?".contains($0) } == true ? said : said + ".")
+        }
+        if !(probeError.map(Probe.needsYou) ?? false) {
+            parts.append("Try Sync; if that fails too, a Claude Code update may have changed what it reads.")
+        }
+        return parts.joined(separator: " ")
     }
 
     /// Sends an alert unless it already went out for this window (allowing for the seconds to
@@ -259,21 +277,21 @@ final class Notifier: NSObject, UNUserNotificationCenterDelegate {
         guard let center else { return done(false) }
         center.getNotificationSettings { settings in
             let status = settings.authorizationStatus
-            Task { @MainActor in
-                if status == .notDetermined {
-                    center.requestAuthorization(options: [.alert, .sound]) { granted, _ in
-                        Task { @MainActor in self.finishTest(granted, done) }
-                    }
-                } else {
-                    self.finishTest(Self.allows(status), done)
+            // Asked from this callback, not from inside the Task: the completion-handler form there drew a
+            // "consider using asynchronous alternative" warning on every build (1.4).
+            if status == .notDetermined {
+                center.requestAuthorization(options: [.alert, .sound]) { granted, _ in
+                    Task { @MainActor in self.finishTest(granted, done) }
                 }
+            } else {
+                Task { @MainActor in self.finishTest(Self.allows(status), done) }
             }
         }
     }
 
     private func finishTest(_ allowed: Bool, _ done: @MainActor (Bool) -> Void) {
         authorized = allowed
-        authorizationCheckedAt = Date()
+        authorizationCheckedAt = ProcessInfo.processInfo.systemUptime
         if allowed { deliver(key: "test", title: "Claude Meter", body: "Notifications are working. You'll hear from it at 80% and 95%.") }
         done(allowed)
     }

@@ -16,7 +16,6 @@ struct SessionsSection: View {
 
     /// The row mascots' scale: 2 points a unit, 32 x 20.
     fileprivate static let mascotScale: CGFloat = 2
-    fileprivate static var mascotWidth: CGFloat { CGFloat(Mascot.width) * mascotScale }
 
     var body: some View {
         let rows = Array(s.burning.prefix(4))
@@ -27,15 +26,16 @@ struct SessionsSection: View {
         // One shared column for the warning, so every name stays aligned when a row has it.
         let warned = rows.contains { warnings[$0.id] != nil }
 
+        // The dial is this card's header (1.5), so the header stays when nothing is burning, the needle at rest.
         VStack(alignment: .leading, spacing: 0) {
-            if !rows.isEmpty { burning(rows, warnings: warnings, warned: warned) }
-            if !rows.isEmpty && !s.cooling.isEmpty {
+            burning(rows, warnings: warnings, warned: warned)
+            if !s.cooling.isEmpty {
                 // More room above than below: the title under it carries its own leading.
                 Rectangle().fill(Theme.hairline).frame(height: 0.5)
                     .padding(.top, 4).padding(.bottom, 1.5)
                     .accessibilityHidden(true)
+                cooling(warned: warned)
             }
-            if !s.cooling.isEmpty { cooling(warned: warned) }
         }
     }
 
@@ -46,32 +46,22 @@ struct SessionsSection: View {
 
     private func burning(_ rows: [Burn], warnings: [String: String], warned: Bool) -> some View {
         let top = rows.map(\.perHour).max() ?? 1
-        let total = s.burning.reduce(0) { $0 + $1.perHour }
-        let pct = s.burning.compactMap(\.pctPerHour).reduce(0, +)
 
         return VStack(alignment: .leading, spacing: 2) {
-            // Last baseline: the title's own, not its symbol's.
-            HStack(alignment: .lastTextBaseline, spacing: 8) {
-                Text("Burning now").font(Theme.title)
-                    .accessibilityAddTraits(.isHeader)
-                Spacer(minLength: 0)
-                Text("\(Fmt.dollars(total))/hr" + (s.calibrated ? " · +\(Fmt.rate(pct))%/hr" : ""))
-                    .font(Theme.meta).monospacedDigit().foregroundStyle(.secondary)
-                    .accessibilityLabel("\(Fmt.dollars(total)) per hour"
-                                        + (s.calibrated ? ", plus \(Fmt.rate(pct)) percent of the \(window) per hour" : ""))
-            }
-            .help("Spend over the last 15 minutes. %/hr is of the \(window)."
-                  + (s.burning.contains(where: \.cloud) ? " Cloud sessions are from Anthropic's sessions list, read every 5 minutes." : ""))
+            // The dial, the title and the total; what a full dial means is in its tooltip.
+            BurnHeader(r: s.burnRate, window: window)
 
-            VStack(spacing: 1) {
-                ForEach(Array(rows.enumerated()), id: \.element.id) { i, b in
-                    SessionRow(phase: Double(i) * Mascot.stagger, name: b.name, model: b.model, tag: b.tag, cloud: b.cloud,
-                               figure: Fmt.dollars(b.perHour),
-                               detail: b.pctPerHour.map { "+\(Fmt.rate($0))%" },
-                               fraction: top > 0 ? b.perHour / top : 0,
-                               warning: warnings[b.id],
-                               warned: warned,
-                               window: window)
+            if !rows.isEmpty {
+                VStack(spacing: 1) {
+                    ForEach(Array(rows.enumerated()), id: \.element.id) { i, b in
+                        SessionRow(phase: Double(i) * Mascot.stagger, name: b.name, model: b.model, tag: b.tag, cloud: b.cloud,
+                                   figure: Fmt.dollars(b.perHour),
+                                   detail: b.pctPerHour.map { "+\(Fmt.rate($0))%" },
+                                   fraction: top > 0 ? b.perHour / top : 0,
+                                   warning: warnings[b.id],
+                                   warned: warned,
+                                   window: window)
+                    }
                 }
             }
         }
@@ -87,13 +77,12 @@ struct SessionsSection: View {
                 Spacer(minLength: 0)
             }
             .help("Idle sessions whose prompt cache expires soon. After that, their next message "
-                  + "re-writes the whole context instead of reading it from cache.")
+                  + "rewrites the whole context instead of reading it from cache.")
 
             VStack(alignment: .leading, spacing: 4) {
                 ForEach(s.cooling.prefix(3)) { c in ColdRow(c: c, window: window) }
             }
             .padding(.leading, Inset.lead)
-            .padding(.trailing, 6)
         }
     }
 }
@@ -149,9 +138,9 @@ private struct ColdRow: View {
     }
 }
 
-/// A burning session: its running mascot in its model's colour, its share of the spend drawn behind
-/// its name (the same bar as `BarRow`), the model in its tooltip, and a warning
-/// ahead of the name for a runaway.
+/// A burning session: its running mascot in its model's colour, its share of the spend as a bar under
+/// its name and figures (the same bar as `BarRow`), the model in its tooltip, and a warning ahead of the
+/// name for a runaway.
 private struct SessionRow: View {
     /// Where its mascot's stride starts, so the rows don't run in lockstep.
     let phase: Double
@@ -175,63 +164,60 @@ private struct SessionRow: View {
     private static let gap = SessionsSection.Inset.gap
 
     var body: some View {
-        let tint = warning != nil ? Color.primary : Theme.neutral // a runaway has its triangle; no colour for it or for Fable
         HStack(alignment: .center, spacing: Self.gap) {
             Mascot(pose: .run, color: ModelFamily(model: model).full, scale: SessionsSection.mascotScale, phase: phase)
             if warned {
                 Image(systemName: "exclamationmark.triangle.fill")
-                    .font(.system(size: 9))
+                    .font(Theme.glyph)
                     .foregroundStyle(Color.primary)
                     .opacity(warning == nil ? 0 : 1)
                     .frame(width: SessionsSection.Inset.warning)
                     .accessibilityHidden(true)
             }
-            // The name has the line to itself (the model is in the tooltip); a tag, which tells same-named
-            // rows apart, goes under it so a long one ("started Sun 9:32 PM") never squeezes the name.
-            VStack(alignment: .leading, spacing: 0) {
-                Text(name).lineLimit(1).truncationMode(.tail)
-                if cloud {
-                    Text(Self.cloudWords)
-                        .font(Theme.meta).foregroundStyle(.secondary).lineLimit(1)
-                } else if let tag {
-                    Text(tagTip(tag))
-                        .font(Theme.meta).foregroundStyle(.secondary).lineLimit(1)
+            // The words and figures, with the share as a bar under them (1.5; the same bar as `BarRow`): it starts
+            // where the name does, so it never sits beside the mascot as a stub.
+            VStack(alignment: .leading, spacing: 1) {
+                HStack(alignment: .center, spacing: Self.gap) {
+                    // The name has the line to itself (the model is in the tooltip); a tag, which tells same-named
+                    // rows apart, goes under it so a long one ("started Sun 9:32 PM") never squeezes the name.
+                    VStack(alignment: .leading, spacing: 0) {
+                        Text(name).lineLimit(1).truncationMode(.tail)
+                        if cloud {
+                            Text(Self.cloudWords)
+                                .font(Theme.meta).foregroundStyle(.secondary).lineLimit(1)
+                        } else if let tag {
+                            Text(tagTip(tag))
+                                .font(Theme.meta).foregroundStyle(.secondary).lineLimit(1)
+                        }
+                    }
+                    .layoutPriority(1)
+                    Spacer(minLength: 4)
+                    HStack(alignment: .firstTextBaseline, spacing: 0) {
+                        Text(figure).monospacedDigit()
+                        Text("/hr").font(Theme.meta).foregroundStyle(.secondary)
+                    }
+                    .fixedSize()
+                    if let detail {
+                        HStack(alignment: .firstTextBaseline, spacing: 0) {
+                            Text(detail).monospacedDigit()
+                            Text("/hr").font(Theme.meta)
+                        }
+                        .foregroundStyle(.secondary)
+                        .fixedSize()
+                        .frame(minWidth: 54, alignment: .trailing)
+                    }
                 }
-            }
-            .layoutPriority(1)
-            Spacer(minLength: 4)
-            HStack(alignment: .firstTextBaseline, spacing: 0) {
-                Text(figure).monospacedDigit()
-                Text("/hr").font(Theme.meta).foregroundStyle(.secondary)
-            }
-            .fixedSize()
-            if let detail {
-                HStack(alignment: .firstTextBaseline, spacing: 0) {
-                    Text(detail).monospacedDigit()
-                    Text("/hr").font(Theme.meta)
-                }
-                .foregroundStyle(.secondary)
-                .fixedSize()
-                .frame(minWidth: 54, alignment: .trailing)
+                ShareBar(fraction: fraction, strong: warning != nil)
             }
         }
         .font(Theme.row)
         .padding(.leading, SessionsSection.Inset.lead)
-        .padding(.trailing, 6)
         .padding(.vertical, 1)
         .background {
-            ZStack(alignment: .leading) {
-                // A runaway's whole row is tinted, however short its bar.
-                if warning != nil {
-                    RoundedRectangle(cornerRadius: 4, style: .continuous).fill(tint.opacity(0.07))
-                }
-                // The bar starts where the mascot ends, so it never sits behind it.
-                GeometryReader { geo in
-                    RoundedRectangle(cornerRadius: 4, style: .continuous)
-                        .fill(tint.opacity(warning == nil ? 0.14 : 0.12))
-                        .frame(width: max(4, geo.size.width * min(fraction, 1)))
-                }
-                .padding(.leading, SessionsSection.Inset.lead + SessionsSection.mascotWidth + 2)
+            // A runaway's whole row is tinted, a little past its edges so the tint doesn't crowd its figures.
+            if warning != nil {
+                RoundedRectangle(cornerRadius: 5, style: .continuous).fill(Color.primary.opacity(0.07))
+                    .padding(.horizontal, -4)
             }
         }
         .modifier(Tip(text: tip))

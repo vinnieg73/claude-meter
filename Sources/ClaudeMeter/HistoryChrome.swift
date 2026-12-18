@@ -149,3 +149,36 @@ enum HistoryChrome {
     static let historyAutosave = "ClaudeMeterHistory"
     static let helpAutosave = "ClaudeMeterHelp"
 }
+
+/// A History module's title with its one-line summary on the right, in one style for every module. A
+/// summary too long to sit beside the title goes under it whole, never cut off.
+struct HistoryHeader: View {
+    let symbol: String
+    let title: String
+    let detail: String?
+    /// The chart below already speaks these facts: VoiceOver skips the line.
+    var detailHidden = false
+
+    var body: some View {
+        ViewThatFits(in: .horizontal) {
+            HStack(alignment: .firstTextBaseline, spacing: 8) {
+                ModuleTitle(symbol: symbol, title: title)
+                Spacer(minLength: 8)
+                line.fixedSize()
+            }
+            VStack(alignment: .leading, spacing: 2) {
+                ModuleTitle(symbol: symbol, title: title)
+                line.fixedSize(horizontal: false, vertical: true)
+                    .padding(.leading, 18) // under the title, past its symbol
+            }
+        }
+    }
+
+    @ViewBuilder private var line: some View {
+        if let detail {
+            Text(detail)
+                .font(Theme.meta).monospacedDigit().foregroundStyle(.secondary)
+                .accessibilityHidden(detailHidden)
+        }
+    }
+}

@@ -159,7 +159,7 @@ struct SignInView: Equatable {
     }
 
     /// "Jan 6".
-    static func short(_ date: Date) -> String { ConsoleCredits.day.string(from: date) }
+    static func short(_ date: Date) -> String { Fmt.monthDay(date) }
 }
 
 // MARK: - The runner

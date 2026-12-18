@@ -9,12 +9,18 @@ enum Theme {
     static let gap: CGFloat = 6
     static let radius: CGFloat = 10
 
+    /// One type scale: hero 20, heading 13, title 12, row 11, meta 10, and 9.5 for chips and chart axes.
     static let hero = Font.system(size: 20, weight: .semibold, design: .rounded).monospacedDigit()
     static let heroUnit = Font.system(size: 13, weight: .semibold, design: .rounded)
+    /// The dropdown's own title, "Claude usage".
+    static let heading = Font.system(size: 13, weight: .semibold)
     static let title = Font.system(size: 12, weight: .semibold)
     static let row = Font.system(size: 11)
     static let meta = Font.system(size: 10)
     static let chip = Font.system(size: 9.5, weight: .medium)
+    static let axis = Font.system(size: 9.5)
+    /// Small symbols set beside meta text: a footer line's icon, a runaway's triangle.
+    static let glyph = Font.system(size: 9)
 
     /// Module fill, its edge, empty tracks, and bars that aren't the highlighted one.
     static let surface = Color.primary.opacity(0.045)
@@ -103,42 +109,57 @@ struct Chip: View {
     }
 }
 
-/// A row with its share drawn behind it: projects by spend, sessions by $/hr.
-struct BarRow<Leading: View>: View {
-    let name: String
-    let value: String
-    var detail: String? = nil
-    /// 0...1 of the row's width; 0 draws no bar.
+/// A row's share as a thin bar on a full-width track, under the row's words (1.5): projects by spend,
+/// sessions by $/hr. Under the words rather than behind them, so a short share never reads as a stub
+/// beside a mascot or a bar that stops mid-word. No minimum width: a sliver of a share is a sliver.
+struct ShareBar: View {
+    /// 0...1 of the track.
     let fraction: Double
-    var tint: Color = Theme.neutral
-    @ViewBuilder var leading: Leading
+    /// The darker fill: cloud sessions' rows, and a runaway.
+    var strong = false
+
+    static let height: CGFloat = 2
 
     var body: some View {
-        HStack(spacing: 6) {
-            leading
-            Text(name).lineLimit(1).truncationMode(.tail)
-            Spacer(minLength: 4)
-            Text(value).monospacedDigit()
-            if let detail {
-                Text(detail).monospacedDigit().foregroundStyle(.secondary)
-                    .frame(width: 54, alignment: .trailing)
+        GeometryReader { geo in
+            ZStack(alignment: .leading) {
+                Capsule().fill(Theme.track)
+                Capsule().fill(Color.primary.opacity(strong ? 0.55 : 0.3))
+                    .frame(width: geo.size.width * min(max(fraction, 0), 1))
             }
         }
-        .font(Theme.row)
-        .padding(.horizontal, 6)
-        .padding(.vertical, 1.5)
-        .background(alignment: .leading) {
-            GeometryReader { geo in
-                RoundedRectangle(cornerRadius: 4, style: .continuous)
-                    .fill(tint.opacity(fraction > 0 ? (tint == Theme.neutral ? 0.16 : 0.18) : 0))
-                    .frame(width: max(4, geo.size.width * min(fraction, 1)))
-            }
-        }
+        .frame(height: Self.height)
+        .accessibilityHidden(true)
     }
 }
 
-extension BarRow where Leading == EmptyView {
-    init(name: String, value: String, detail: String? = nil, fraction: Double, tint: Color = Theme.neutral) {
-        self.init(name: name, value: value, detail: detail, fraction: fraction, tint: tint) { EmptyView() }
+/// A name and its figure, with its share as a `ShareBar` under them.
+struct BarRow: View {
+    let name: String
+    let value: String
+    var detail: String? = nil
+    /// 0...1 of the row's width.
+    let fraction: Double
+    /// The darker bar (cloud sessions' rows).
+    var strong = false
+    /// Off for a row that has no share to draw (This week's "Other").
+    var bar = true
+
+    var body: some View {
+        // The bar hugs its own row's words (in their descender room), clear of the next row's.
+        VStack(spacing: 1) {
+            HStack(spacing: 6) {
+                Text(name).lineLimit(1).truncationMode(.tail)
+                Spacer(minLength: 4)
+                // Figures never give way: the name truncates first.
+                Text(value).monospacedDigit().fixedSize()
+                if let detail {
+                    Text(detail).monospacedDigit().foregroundStyle(.secondary).fixedSize()
+                        .frame(minWidth: 54, alignment: .trailing)
+                }
+            }
+            .font(Theme.row)
+            if bar { ShareBar(fraction: fraction, strong: strong) }
+        }
     }
 }

@@ -9,6 +9,10 @@ final class HotKey {
     /// False when another app already holds the combination.
     private(set) var registered = false
 
+    /// The footer's words when `registered` is false: what happened and what to do about it.
+    static let takenNotice = "⌃⌥⌘U is already taken by another app, so the shortcut isn't working. "
+        + "Turn Shortcut off in the gear menu, or quit that app, then turn Shortcut off and on again."
+
     /// ⌃⌥⌘U by default: clear of the shortcuts common apps ship with.
     init(keyCode: UInt32 = UInt32(kVK_ANSI_U),
          modifiers: UInt32 = UInt32(controlKey | optionKey | cmdKey),

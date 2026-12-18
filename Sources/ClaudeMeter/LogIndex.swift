@@ -450,7 +450,7 @@ final class LogIndex: @unchecked Sendable {
               let cache = try? PropertyListDecoder().decode(IndexCache.self, from: data),
               cache.version == IndexCache.version else { return }
         let cutoff = clock().addingTimeInterval(-horizon)
-        marks = cache.marks // marks from before `head` existed read with none, and are re-checked on the next read
+        marks = cache.marks // every cache this accepts (4) postdates `head` (0.8.3), so a mark has one unless its file couldn't be read
         turns = cache.turns.filter { $0.at >= cutoff }.sorted { $0.at < $1.at }
         reindex()
         projectOfSession = cache.projectOfSession

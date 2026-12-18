@@ -65,7 +65,9 @@ enum Status {
 
         lines.append("claude CLI: \(Probe.cliPath ?? "not found")")
 
-        let state = StateStore().state
+        let store = StateStore()
+        let state = store.state
+        if let note = store.recovery { lines.append("state file: \(note)") }
         if let r = state.lastExact {
             let age = Int(max(0, Date().timeIntervalSince(r.at)) / 60) // not "-1m" for one stamped a little ahead
             let windows = [("5h", r.fiveHour), ("week", r.weekly)]
@@ -122,6 +124,12 @@ enum Status {
         lines += CloudSessions.statusLines(state: state)
         lines += PlanCredits.statusLines()
         lines += ConsoleCredits.statusLines()
+        // Saved files that wouldn't read, kept rather than written over (`StateStore`, `CloudSessions.save`), and the
+        // copy state.json goes back to when that happens.
+        let kept = ((try? FileManager.default.contentsOfDirectory(atPath: Paths.support.path)) ?? []).filter { $0.contains(".unreadable-") }
+        if !kept.isEmpty { lines.append("kept, couldn't be read: \(kept.sorted().joined(separator: ", ")) (in \(Paths.support.path))") }
+        let backupAt = (try? StateStore.backup.resourceValues(forKeys: [.contentModificationDateKey]))?.contentModificationDate
+        lines.append("state backup: " + (backupAt.map { "saved \(Fmt.when($0))" } ?? "none yet (written by 1.5 and later)"))
         let caps = [("5h", state.calibration.cap5h), ("week", state.calibration.capWeek)]
             .compactMap { name, cap in cap.map { "\(name) \(Fmt.dollars($0))" } }
         lines.append("calibrated caps: " + (caps.isEmpty ? "none yet" : caps.joined(separator: ", ")))

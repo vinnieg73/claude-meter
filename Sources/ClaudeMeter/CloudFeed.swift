@@ -194,15 +194,40 @@ enum CloudSessions {
     /// The setting (right-click → Cloud sessions); on unless turned off.
     static let settingKey = "cloudSessions"
 
+    /// cloud.json was there at the last load but wouldn't read (cut short, a shape this version can't read). The
+    /// next save sets it aside as `cloud.unreadable-<time>.json` rather than write an empty ledger over it, as
+    /// state.json's is (`StateStore`). Only the running app saves, from the main actor.
+    nonisolated(unsafe) private(set) static var damaged = false
+    static let damagedNotice = "The saved cloud sessions couldn't be read, so cloud spend is read again from the "
+        + "sessions list; sessions no longer listed aren't counted."
+
     static func load() -> CloudStore? {
-        guard let data = try? Data(contentsOf: file) else { return nil }
-        return try? JSONCoding.decoder().decode(CloudStore.self, from: data)
+        let data: Data
+        do {
+            data = try Data(contentsOf: file)
+        } catch {
+            // No file yet is nothing to keep; any other failure (a permission, a disk error) is one to leave be.
+            let e = error as NSError
+            if !(e.domain == NSCocoaErrorDomain && e.code == NSFileReadNoSuchFileError) { damaged = true }
+            return nil
+        }
+        guard let store = try? JSONCoding.decoder().decode(CloudStore.self, from: data) else {
+            damaged = true
+            return nil
+        }
+        return store
     }
 
     /// Titles, costs and times only (never the sign-in), readable by you alone.
     static func save(_ store: CloudStore) {
         guard let data = try? JSONCoding.encoder(pretty: true).encode(store) else { return }
         Paths.makeSupport()
+        if damaged {
+            let aside = Paths.support.appendingPathComponent("cloud.unreadable-\(Int(Date().timeIntervalSince1970)).json")
+            // Couldn't set it aside: leave it be rather than write over it.
+            if (try? FileManager.default.moveItem(at: file, to: aside)) == nil, FileManager.default.fileExists(atPath: file.path) { return }
+            damaged = false
+        }
         try? data.write(to: file, options: .atomic)
         _ = chmod(file.path, 0o600)
     }
@@ -530,7 +555,9 @@ final class CloudFeed {
 
     /// From the meter's 10-second tick.
     func tick(now: Date = Date()) {
-        guard enabled, !running, now >= nextPoll else { return }
+        // Due, or due further ahead than any wait this sets: set under a clock that has since been put back,
+        // which would otherwise stop the reads for as long as it went back.
+        guard enabled, !running, now >= nextPoll || nextPoll.timeIntervalSince(now) > Self.rateLimitedWait + 60 else { return }
         running = true
         Task { [weak self] in
             let read = await CloudSessions.read()
@@ -573,16 +600,19 @@ enum Credentials {
 
     nonisolated(unsafe) private static var cached: Value?
     nonisolated(unsafe) private static var cachedStatus: Status?
-    nonisolated(unsafe) private static var loadedAt = Date.distantPast
+    /// Uptime, not the wall clock: a clock set back would keep the old copy (and its sign-in state) until it caught up.
+    nonisolated(unsafe) private static var loadedAt = -TimeInterval.infinity
     private static let lock = NSLock()
     private static let minReload: TimeInterval = 15
+
+    private static var sinceLoaded: TimeInterval { ProcessInfo.processInfo.systemUptime - loadedAt }
 
     static func current(forceReload: Bool = false) -> Value? {
         lock.lock()
         defer { lock.unlock() }
         if !forceReload, let c = cached, (c.expires ?? .distantFuture) > Date().addingTimeInterval(60) { return c }
         // Each read runs /usr/bin/security; while the saved sign-in stays expired, at most every 15 s.
-        if Date().timeIntervalSince(loadedAt) < minReload { return cached }
+        if sinceLoaded < minReload { return cached }
         reload()
         return cached
     }
@@ -593,7 +623,7 @@ enum Credentials {
     static func status() -> Status? {
         lock.lock()
         defer { lock.unlock() }
-        if Date().timeIntervalSince(loadedAt) >= minReload { reload() }
+        if sinceLoaded >= minReload { reload() }
         return cachedStatus
     }
 
@@ -603,11 +633,11 @@ enum Credentials {
         defer { lock.unlock() }
         cached = nil
         cachedStatus = nil
-        loadedAt = .distantPast
+        loadedAt = -.infinity
     }
 
     private static func reload() {
-        loadedAt = Date()
+        loadedAt = ProcessInfo.processInfo.systemUptime
         switch keychainItem(service: "Claude Code-credentials") {
         case .found(let raw):
             let parsed = parse(raw)

@@ -23,12 +23,9 @@ struct FableCard: View {
                     .fixedSize(horizontal: false, vertical: true)
             }
             if let line {
-                Text(line)
-                    .font(Theme.meta)
-                    .monospacedDigit()
-                    .foregroundStyle(.secondary)
-                    .lineLimit(1)
-                    .minimumScaleFactor(0.85)
+                // "This Mac" in the quiet column, each part beside it in full size (1.5; it used to shrink to
+                // fit one line).
+                MetaLines(lines: MetaLine.stacked(line))
                     .help(tooltip)
             }
         }

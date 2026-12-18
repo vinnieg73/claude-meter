@@ -6,6 +6,11 @@ set -euo pipefail
 # and are left alone.
 RUNNING='ClaudeMeter\.app/Contents/MacOS/ClaudeMeter$'
 cd "$(dirname "$0")/.."
+# A mistyped --install would otherwise just build, and look like it installed.
+case "${1:-}" in
+  ""|--install) ;;
+  *) echo "usage: scripts/build.sh [--install]" >&2; exit 2 ;;
+esac
 
 swift build -c release
 BIN="$(swift build -c release --show-bin-path)"

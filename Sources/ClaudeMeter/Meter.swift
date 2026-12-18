@@ -71,6 +71,48 @@ struct Burn: Identifiable {
     var cloud = false
 }
 
+/// How fast Claude is being used right now, for the burn-rate dial (1.5): the last 15 minutes as a rate, this
+/// Mac's turns and the cloud sessions' cost together, the way Burning now counts them, and the busiest 15
+/// minutes of the last 7 days, which is what a full dial means. The sessions list gives a cloud session's
+/// dollars, never its tokens, so the tokens are this Mac's alone and the needle goes by dollars: a dial on
+/// tokens would sit at rest while the cloud burns.
+struct BurnRate: Equatable {
+    /// Whether cloud sessions are in the numbers: the setting is off, the list is read, or it isn't answering.
+    enum Cloud {
+        case off, counted, notRead
+
+        /// Off: the setting is, so nothing is in the ledger. Not read: the list has never answered, or not for
+        /// half an hour (`Snapshot.cloudGap`). A cloud that isn't read is never shown as a cloud at rest.
+        static func state(on: Bool, known: Bool, gap: Bool) -> Cloud {
+            !on ? .off : known && !gap ? .counted : .notRead
+        }
+    }
+
+    /// Dollars an hour at pay-as-you-go prices, this Mac and the cloud sessions together.
+    var perHour = 0.0
+    /// The cloud sessions' part of it.
+    var cloudPerHour = 0.0
+    /// This Mac's tokens a minute: input, output and cache, as Today's "tok" counts them.
+    var macTokensPerMinute = 0.0
+    /// Points of the 5-hour window (the week, with no 5-hour limit) an hour, once a cap is known.
+    var pctPerHour: Double?
+    /// The busiest whole quarter-hour of the last 7 days, as the same rate: this Mac and the cloud together.
+    var peakPerHour = 0.0
+    var cloud = Cloud.off
+
+    /// A full dial is never less than this, so a first quiet week doesn't pin the needle on a few dollars.
+    static let floorPerHour = 20.0
+
+    var macPerHour: Double { max(0, perHour - cloudPerHour) }
+    /// What a full dial stands for: the busiest quarter-hour, the rate right now if that is higher, or the floor.
+    var fullPerHour: Double { max(peakPerHour, perHour, Self.floorPerHour) }
+    /// The full dial is the floor: nothing in the last 7 days was busier.
+    var atFloor: Bool { fullPerHour == Self.floorPerHour }
+
+    /// Where the needle sits, 0 to 1.
+    var fraction: Double { min(1, max(0, perHour / fullPerHour)) }
+}
+
 /// A session idle long enough to stop burning, whose prompt cache will expire before long.
 /// Its next message after that re-writes the whole context instead of reading it from cache.
 struct Cooling: Identifiable {
@@ -164,6 +206,8 @@ struct Snapshot {
     var fable: FableView?
     var calibrated = false
     var burning: [Burn] = []
+    /// The burn-rate dial's numbers (1.5): the last 15 minutes as a rate, and what a full dial means.
+    var burnRate = BurnRate()
     var runaways: [Runaway] = []
     var cooling: [Cooling] = []
     var weekShares: [Share] = []
@@ -178,8 +222,9 @@ struct Snapshot {
     var planCredits: PlanCredits.Reading?
     /// Anthropic's split of this week by app (Claude Code, Chats, Cowork, Claude Duet), from the same read.
     var weekSurfaces: [PlanCredits.Surface]?
-    /// Set while the 5-hour pace hits the cap before the reset: when (the reset itself while
-    /// the warning holds on a pace that lands just under it).
+    /// Set while the pace of the window that leads the menu bar (the 5-hour window, or the week with no 5-hour
+    /// limit) hits the cap before the reset: when (the reset itself while the warning holds on a pace that lands
+    /// just under it).
     var capWarning: Date?
     /// Today's spend: this Mac's turns and (1.3) the cloud sessions' together.
     var todayCost = 0.0
@@ -192,7 +237,12 @@ struct Snapshot {
     var models: [Row] = []
     var daily: [DayBar] = []
     var probing = false
+    /// The footer's words for a probe that failed (`Meter.probeStatus`): what happened in plain words, and
+    /// under it when the next try is. Nil while probes work, and for a sign-out (it has its own notice).
     var probeStatus: String?
+    /// Set while no probe can run until you fix something (Claude Code missing, or not starting): the card
+    /// that waits for a reading says this instead of "One comes with your next message."
+    var probeBlocked: String?
     var tapSeen: Date?
     /// Any exact reading at all, so the empty 5-hour card doesn't read like a first install.
     var hasReading = false
@@ -217,7 +267,7 @@ struct Snapshot {
 final class Meter: ObservableObject {
     @Published private(set) var snapshot = Snapshot()
     @Published private(set) var launchAtLogin = SMAppService.mainApp.status == .enabled
-    @Published private(set) var loginError: String?
+    @Published var loginError: String? // settable for the renders' fixtures (`Preview`)
     /// A one-off message for the footer, e.g. when notifications are switched off in System Settings.
     @Published var notice: String?
     /// The shortcut's own message (keys taken by another app), apart from `notice`, so neither
@@ -257,7 +307,9 @@ final class Meter: ObservableObject {
     /// What the cloud sessions spent (the feed's ledger), sorted by when it was booked. Empty with the
     /// setting off. Counted with this Mac's turns wherever the meter turns spend into %: calibration, the
     /// estimate between readings and the pace. Internal for the replay's synthetic checks.
-    var cloudSpend: [CloudSpend] = []
+    var cloudSpend: [CloudSpend] = [] {
+        didSet { heldBurnPeak = nil }
+    }
     /// The list has answered at least once, so the week's cloud part is a number, not unknown.
     var cloudKnown = false
     /// When the list last answered (`CloudStore.readAt`), for `Snapshot.cloudGap`.
@@ -296,9 +348,13 @@ final class Meter: ObservableObject {
             var running = 0.0
             spent = [0] + turns.map { running += $0.cost; return running }
             firstTurnAt = nil
+            heldBurnPeak = nil
         }
     }
     private var spent: [Double] = [0]
+    /// The busiest quarter-hour of the last 7 days (`burnPeak(_:)`), kept until the turns, the cloud entries or
+    /// the quarter-hour change: the dial asks on every recompute.
+    private var heldBurnPeak: (quarter: Int, covered: Date, perHour: Double)?
     /// Each session's first turn, built once per change to `turns` (`tagSharedNames`), not by scanning
     /// every turn for every same-named row on every recompute.
     private var firstTurnAt: [String: Date]?
@@ -315,6 +371,9 @@ final class Meter: ObservableObject {
     /// Cap warning, with some hysteresis so a wobbling pace doesn't flip the menu bar every tick.
     private var warningOn = false
     private var warningWindow: Date?
+    /// Made-up readings that stand in for the history log, in time order. Only the replay's synthetic checks set
+    /// it (the average pace and History's windows read the log, and the real one holds nothing near their dates).
+    var historyOverride: [ExactReading]?
     /// The history log, read incrementally: readings so far, and how far the file was read.
     private var historyReadings: [ExactReading] = []
     private var historyEnd: UInt64 = 0
@@ -373,13 +432,33 @@ final class Meter: ObservableObject {
     private static func windowOpening(_ firstMessage: Date) -> Date {
         Date(timeIntervalSince1970: (firstMessage.timeIntervalSince1970 / 600).rounded(.down) * 600)
     }
-    private static let blockedNotice =
-        "Notifications are blocked for Claude Meter. Turn them on in the settings pane that just opened."
-    private static let loadingNotice = "Still reading your Claude Code logs. Try Sync again in a moment."
-    private static let noWindowNotice =
-        "No 5-hour window is open, and a probe would start one. It will sync once one opens, here or elsewhere."
+    // The footer's words (internal for the renders' fixtures). Each says what is going on and what, if anything, to do;
+    // they stay up a while, so none says "just opened".
+    static let blockedNotice =
+        "Notifications are blocked for Claude Meter. Turn them on in System Settings → Notifications → Claude Meter."
+    static let loadingNotice = "Still reading your Claude Code logs. Try Sync again in a moment."
+    /// Only on a plan with a 5-hour limit. With none, a probe opens nothing, so Sync just takes a reading
+    /// (`mayProbe`) and there is nothing to say: 1.4 said "No 5-hour window is open" on a plan that has none.
+    static let noWindowNotice =
+        "No 5-hour window is open, and syncing now would open one. It syncs by itself once one opens, here or elsewhere."
+    static let loginApprovalNotice =
+        "Open at login is waiting for your OK: turn Claude Meter on in System Settings → General → Login Items."
+    /// What happened to each saved file that wouldn't read, and that it was kept: nil when they all read.
+    static func damagedNotice(_ parts: [String?]) -> String? {
+        let parts = parts.compactMap { $0 }
+        guard !parts.isEmpty else { return nil }
+        return (parts + [parts.count > 1 ? "Both damaged files are kept, not deleted." : "The damaged file is kept, not deleted."])
+            .joined(separator: " ")
+    }
     /// A footer notice that only informs (Sync has nothing to do yet), not a problem: drawn gray (`FooterView`).
-    static func isInformation(_ notice: String) -> Bool { notice == loadingNotice || notice == noWindowNotice }
+    static func isInformation(_ notice: String) -> Bool { [loadingNotice, noWindowNotice].contains(notice) }
+
+    /// The footer's words for a failed probe: the failure in plain words (`Probe.plain`), and on a line of its
+    /// own when the next try is. `error` is the probe's own text, which is what stays in `state.json`.
+    static func probeStatus(_ error: String, retryAt: Date?, now: Date) -> String {
+        let retry = retryAt.map { $0 > now ? "Tries again at \(Fmt.when($0))." : "Tries again with your next message." }
+        return [Probe.plain(error), retry].compactMap { $0 }.joined(separator: "\n")
+    }
 
     func start() {
         _ = notifier // set as the notification delegate before anything is posted
@@ -392,6 +471,10 @@ final class Meter: ObservableObject {
         }
         cloud.setEnabled(cloudOn)
         takeCloud()
+        // A saved file that wouldn't read is kept, never written over (`StateStore`, `CloudSessions.save`): say so.
+        if let words = Self.damagedNotice([store.recovery, cloudOn && CloudSessions.damaged ? CloudSessions.damagedNotice : nil]) {
+            notice = words
+        }
         credits.onChange = { [weak self] in
             guard let self else { return }
             if let r = credits.plan {
@@ -591,6 +674,8 @@ final class Meter: ObservableObject {
     /// Open at login can change under us (System Settings > Login Items), so the menu asks first.
     func refreshLaunchAtLogin() {
         launchAtLogin = SMAppService.mainApp.status == .enabled
+        // Approved in System Settings since: the red line asking for it no longer holds.
+        if launchAtLogin, loginError == Self.loginApprovalNotice { loginError = nil }
     }
 
     func refreshNow() {
@@ -667,7 +752,8 @@ final class Meter: ObservableObject {
     /// use this Mac can't see (cloud sessions, claude.ai, the phone) moves it too, and a probe is a
     /// tiny Haiku turn. With no window open it waits for one to open: a message here, or a window the usage report lists
     /// (opened elsewhere). A probe would open one.
-    /// Forced (Sync) runs regardless of timing. Either way, never when it would open a window.
+    /// Forced (Sync) runs regardless of timing, and with no 5-hour limit regardless of use too (`mayProbe`).
+    /// Either way, never when it would open a window.
     /// A failure waits before trying again: a minute, doubling to half an hour, or five minutes
     /// when only you can fix it (signed out).
     func sync(force: Bool) {
@@ -679,7 +765,7 @@ final class Meter: ObservableObject {
             return
         }
         refreshFable(force: force, now: now)
-        guard windowOpen(now) else {
+        guard mayProbe(now, forced: force) else {
             if force { notice = Self.noWindowNotice }
             return
         }
@@ -777,13 +863,7 @@ final class Meter: ObservableObject {
             case .limits(let limits):
                 fableFailures = 0
                 fableRetryAt = nil
-                // The report needs a sign-in too, so this one says Claude Code is signed in again. Probes wait
-                // for an open window, so signing in while idle would otherwise leave the cards on "Signed out"
-                // until the next message.
-                if let error = store.state.probeError, Probe.isSignedOut(error) {
-                    store.state.probeError = nil
-                    store.state.probeRetryAt = nil
-                }
+                usageAnswered()
                 let wasOpen = windowOpen(clock())
                 takeFable(limits, at: launched)
                 // A window opened away from this Mac: probe now rather than at the next tick.
@@ -856,6 +936,27 @@ final class Meter: ObservableObject {
             }
         }
         store.save()
+    }
+
+    /// The usage report answered. It runs the same Claude Code and needs a sign-in too, so a held probe error
+    /// that said Claude Code is signed out, missing or won't start no longer holds. Probes wait for an open
+    /// window, so signing in (or installing Claude Code) while idle would otherwise leave the cards and the
+    /// footer saying so until the next message: 1.5's footer says "Install it, then press Sync.", and Sync
+    /// with no window open runs only this report. An error the next try may get past (offline) stays.
+    func usageAnswered() {
+        if let error = store.state.probeError, Probe.needsYou(error) {
+            store.state.probeError = nil
+            store.state.probeRetryAt = nil
+        }
+    }
+
+    /// Whether a probe may run now. The meter's own (once a minute) only while `windowOpen`. Sync's (`forced`)
+    /// too on a plan with a 5-hour limit, where a probe with no window open would open one. With no 5-hour
+    /// limit a probe opens nothing, and `windowOpen` there only says whether there is anything new to measure:
+    /// that holds the meter's own probes back, not a Sync you pressed (1.5: before, Sync on such a plan with no
+    /// use in the last 10 minutes took no reading and said why instead).
+    func mayProbe(_ now: Date, forced: Bool) -> Bool {
+        windowOpen(now) || (forced && noFiveHourLimit)
     }
 
     /// A probe is a request, and a request opens a 5-hour window if none is open, moving your
@@ -1243,10 +1344,8 @@ final class Meter: ObservableObject {
         s.probing = probing
         // Not a sign-out: that has its own notice on top, with the button that fixes it (1.4).
         if let error = store.state.probeError, !Probe.isSignedOut(error) {
-            let retry = store.state.probeRetryAt.map {
-                $0 > now ? " · retry \(Fmt.when($0))" : " · retries with your next message"
-            } ?? ""
-            s.probeStatus = "Probe failed: \(error)\(retry)"
+            s.probeStatus = Self.probeStatus(error, retryAt: store.state.probeRetryAt, now: now)
+            s.probeBlocked = Probe.blocked(error)
         }
         s.tapSeen = store.state.tapSeen.flatMap { now.timeIntervalSince($0) < 6 * 3600 ? $0 : nil } // a live feed only (FooterView)
         s.hasReading = store.state.lastExact != nil
@@ -1268,12 +1367,15 @@ final class Meter: ObservableObject {
             // most of all) would show a guess that reads like a reading. A Dashboard-fed one still shows.
             // Signed out by the keychain record's word too (1.4), not only once a probe has failed: with no
             // window open no probe runs, and the cards went on showing estimates.
+            // The week's card whether or not anything was spent here since its reading (1.5): with under half
+            // a point logged it still counted as exact, and showed "40%" and "exact · 2d ago" while the meter
+            // couldn't know what the week had moved by elsewhere.
             if s.signIn.phase == .out {
                 func old(_ w: WindowView, after: TimeInterval) -> Bool {
                     w.asOf.map { now.timeIntervalSince($0) > after } ?? true
                 }
                 if let f = s.fiveHour, f.idle || f.stale || old(f, after: Self.staleAfter) { s.fiveHour?.blind = true }
-                if let w = s.weekly, !w.exact, old(w, after: 86400) { s.weekly?.blind = true }
+                if let w = s.weekly, old(w, after: 86400) { s.weekly?.blind = true }
             }
             s.extras = extras(now)
             let recent = recentBySession(now)
@@ -1283,11 +1385,21 @@ final class Meter: ObservableObject {
             let flagged = Set(s.runaways.map(\.id))
             s.burning = burning(recent, flagged: flagged, cloud: cloudBurning(now))
             s.cooling = cooling(recent, now: now).filter { !flagged.contains($0.id) }
+            // Signed out, the cloud isn't being read from that moment, though the list only counts as having
+            // stopped answering (`cloudGap`) half an hour later.
+            s.burnRate = burnRate(now, cloudGap: s.cloudGap != nil || s.signIn.phase == .out)
             tagSharedNames(&s, recent, now: now)
             fillToday(&s, now: now)
             fillWeekShares(&s, now: now)
             s.weekValue = weekValue(s, now: now)
             s.fable = fable(s, now: now)
+            // The Fable limit by the week's rule (1.5): signed out with its reading over a day old, it shows no
+            // reading. It read "3%" and "exact · 2d 0h ago" beside a weekly card that said there was none. A
+            // reading with no time on it counts as old, as it does for the week.
+            if s.signIn.phase == .out, let limit = s.fable?.limit,
+               limit.asOf.map({ now.timeIntervalSince($0) > 86400 }) ?? true {
+                s.fable?.limit?.blind = true
+            }
             s.credits = ConsoleCredits.view(anchor: credits.anchor, read: credits.read, now: now)
             s.planCredits = credits.plan.flatMap { $0.everOn || ($0.balance ?? 0) > 0 ? $0 : nil }
             s.weekSurfaces = PlanCredits.currentSurfaces(credits.plan, now: now)
@@ -1307,9 +1419,12 @@ final class Meter: ObservableObject {
             }
         }
 
+        // A % the card no longer shows (signed out, `blind`) isn't a current reading, so it gets the "~" an estimate
+        // has (1.5): the title read "40% · 3d0h" over a weekly card that said "Signed out, so no reading."
+        func titlePct(_ w: WindowView) -> String { (w.exact && !w.blind ? "" : "~") + Fmt.pct(w.pct) }
         if s.noFiveHourLimit, let w = s.weekly {
             // The week alone (2026-10-30): "41% · 3d4h", or "~71% · cap Sun 9:40" when the pace spends it first.
-            let pct = (w.exact ? "" : "~") + Fmt.pct(w.pct)
+            let pct = titlePct(w)
             if let capAt = s.capWarning {
                 // The run-out time says AM or PM (2026-11-04). Today's has no weekday, any other day's has one; "cap" goes
                 // first when the title won't fit beside the notch with it ("~99% · cap Wed 10:49 AM" is 24 pt too wide).
@@ -1323,7 +1438,7 @@ final class Meter: ObservableObject {
             s.menuPct = w.pct
             s.level = max(w.level, s.capWarning != nil ? .warn : .normal)
         } else if let f = s.fiveHour {
-            let fivePct = (f.exact ? "" : "~") + Fmt.pct(f.pct)
+            let fivePct = titlePct(f)
             // Candidates, longest first; the run-out time says AM or PM (2026-11-04), and "cap" goes if it won't fit.
             var times: [String] = []
             if let capAt = s.capWarning {
@@ -1336,7 +1451,7 @@ final class Meter: ObservableObject {
             if showWeeklyInTitle, let w = s.weekly {
                 // With the week, the 5-hour % is left to the ring, so the title fits beside the notch
                 // (2026-10-19): "2h50m wk 41%", and "10:49 AM wk ~100%" for a cap ("cap 10:49 AM wk ~100%" is 14 pt too wide).
-                let weekPct = " wk " + (w.exact ? "" : "~") + Fmt.pct(w.pct)
+                let weekPct = " wk " + titlePct(w)
                 title = Fmt.fittingTitle(times.map { $0 + weekPct } + [fivePct + weekPct])
                 level = max(level, w.level) // colour only by what the title shows
             }
@@ -1525,9 +1640,11 @@ final class Meter: ObservableObject {
         }
         if let first = readings.first, now.timeIntervalSince(first.at) >= 3 * 86400 {
             let cap = store.state.calibration.capWeek
-            // What a week used after its last reading, up to its reset, from the logs.
+            // What a week used after its last reading, up to its reset: this Mac's logs and the cloud sessions,
+            // as the cap that turns them into points is learned from both (1.5; it was this Mac's alone, so a
+            // week that ended on cloud work counted for less than it used).
             func tail(_ r: (at: Date, window: Window)) -> Double {
-                let logged = cap.map { cost(from: r.at, to: r.window.resetsAt) / $0 * 100 } ?? 0
+                let logged = cap.map { spend(from: r.at, to: r.window.resetsAt) / $0 * 100 } ?? 0
                 return min(logged, max(0, 100 - r.window.pct))
             }
             var used = 0.0
@@ -1554,6 +1671,10 @@ final class Meter: ObservableObject {
 
     /// The history log, read only as far as it has grown since last time.
     private func exactHistory(since: Date) -> [ExactReading] {
+        if let made = historyOverride {
+            let now = clock()
+            return made.filter { $0.at >= since && $0.at <= now }
+        }
         let attributes = try? FileManager.default.attributesOfItem(atPath: Paths.history.path)
         let size = (attributes?[.size] as? NSNumber)?.uint64Value ?? 0
         let file = (attributes?[.systemFileNumber] as? NSNumber)?.uint64Value
@@ -1807,6 +1928,66 @@ final class Meter: ObservableObject {
         }
     }
 
+    /// The burn-rate dial's numbers (1.5): everything this Mac logged and the cloud sessions list booked in
+    /// the last 15 minutes, as rates. The dollars are Burning now's own (its rows leave out a session under
+    /// $0.50/hr; this doesn't, so the two can differ by cents). Tokens are this Mac's: the list has none.
+    private func burnRate(_ now: Date, cloudGap: Bool) -> BurnRate {
+        let span = Self.burnLookback
+        let from = now.addingTimeInterval(-span)
+        let lower = first(atOrAfter: from)
+        let upper = max(lower, first(atOrAfter: now.addingTimeInterval(1)))
+        var mac = 0.0, tokens = 0
+        for t in turns[lower..<upper] {
+            mac += t.cost
+            tokens += t.tokens
+        }
+        let cloud = cloudCost(from: from, to: now)
+        var r = BurnRate()
+        r.perHour = (mac + cloud) / (span / 3600)
+        r.cloudPerHour = cloud / (span / 3600)
+        r.macTokensPerMinute = Double(tokens) / (span / 60)
+        let cap = noFiveHourLimit ? store.state.calibration.capWeek : store.state.calibration.cap5h
+        r.pctPerHour = cap.map { r.perHour / $0 * 100 }
+        r.peakPerHour = burnPeak(now)
+        r.cloud = .state(on: cloudOn, known: cloudKnown, gap: cloudGap)
+        return r
+    }
+
+    /// The busiest whole quarter-hour (on the clock's quarters) of the last 7 days, or of what the logs cover, as
+    /// dollars an hour: the spend this Mac and the cloud sessions made together. The quarter now under way isn't
+    /// one of them; `BurnRate` sets it beside this itself.
+    private func burnPeak(_ now: Date) -> Double {
+        let span = Self.burnLookback
+        let quarter = Int((now.timeIntervalSince1970 / span).rounded(.down))
+        if let held = heldBurnPeak, held.quarter == quarter, held.covered == coveredFrom { return held.perHour }
+        let start = max(now.addingTimeInterval(-Self.week), coveredFrom)
+        let firstQuarter = Int((start.timeIntervalSince1970 / span).rounded(.up))
+        let count = quarter - firstQuarter
+        var best = 0.0
+        if count > 0 {
+            let t0 = Date(timeIntervalSince1970: Double(firstQuarter) * span)
+            let t1 = Date(timeIntervalSince1970: Double(quarter) * span)
+            var spent = [Double](repeating: 0, count: count)
+            let lower = first(atOrAfter: t0)
+            for t in turns[lower..<max(lower, first(atOrAfter: t1))] {
+                spent[min(count - 1, max(0, Int(t.at.timeIntervalSince(t0) / span)))] += t.cost
+            }
+            for e in cloudSpend[cloudIndex(atOrAfter: t0)...] {
+                // Each quarter its span touches takes its share (a rise is spread over the time since the read before).
+                let lo = max(0, Int(max(min(e.from, e.at), t0).timeIntervalSince(t0) / span))
+                let hi = min(count - 1, Int(e.at.timeIntervalSince(t0) / span))
+                guard lo <= hi else { continue }
+                for q in lo...hi {
+                    let a = t0.addingTimeInterval(Double(q) * span)
+                    spent[q] += e.share(from: a, to: a.addingTimeInterval(span))
+                }
+            }
+            best = (spent.max() ?? 0) / (span / 3600)
+        }
+        heldBurnPeak = (quarter, coveredFrom, best)
+        return best
+    }
+
     /// On once the pace caps the window at least 10 minutes before it resets; off once the pace
     /// lands under 95% at the reset. In between it holds, so a wobbling pace doesn't flicker,
     /// and while it holds with no cap time the reset itself is when the cap comes.
@@ -1903,10 +2084,11 @@ final class Meter: ObservableObject {
         s.weekElsewhere = other >= 2 ? other : nil
     }
 
-    /// The cloud sessions' spend in [from, to) by title.
+    /// The cloud sessions' spend in [from, to) by title. From the first entry booked at or after `from`, as
+    /// `cloudCost`: one booked before it spent nothing in the range, so scanning the whole ledger every tick was waste.
     private func cloudByTitle(from: Date, to: Date) -> [String: Double] {
         var byTitle: [String: Double] = [:]
-        for e in cloudSpend {
+        for e in cloudSpend[cloudIndex(atOrAfter: from)...] {
             let part = e.share(from: from, to: to)
             if part > 0 { byTitle[e.title, default: 0] += part }
         }
@@ -2095,13 +2277,16 @@ final class Meter: ObservableObject {
             // Its own rate only from as much as calibration would learn a cap from (10% and $0.50 behind
             // it), and only from the spend since an early reset: a few points over a little spend would
             // carry what was logged after it far past the cap. Short of that, today's cap.
+            // The spend is this Mac's and the cloud sessions' together (1.5), as the cap is learned from both:
+            // from this Mac's alone, a window spent mostly in the cloud with no reading peaked far too low, and
+            // one with a reading took its own rate from a sliver of what the reading had measured.
             func peak(_ start: Date, _ end: Date, reset: Date) -> (Double, Bool) {
                 if let e = latestExact[key(reset)] {
-                    let before = cost(from: max(start, e.restart ?? .distantPast), to: e.at)
+                    let before = spend(from: max(start, e.restart ?? .distantPast), to: e.at)
                     let own = e.pct >= 10 && before > 0.5 ? before / (e.pct / 100) : cap
-                    return (max(e.top, e.pct + cost(from: e.at, to: min(end, now)) / own * 100), true)
+                    return (max(e.top, e.pct + spend(from: e.at, to: min(end, now)) / own * 100), true)
                 }
-                return (cost(from: start, to: min(end, now)) / cap * 100, false)
+                return (spend(from: start, to: min(end, now)) / cap * 100, false)
             }
             var drawn: [Date] = [] // the resets a window has been drawn for
             // Walk the windows forward from the start of the logs, so their edges are the real
@@ -2169,38 +2354,40 @@ final class Meter: ObservableObject {
             } else if let atReset = w.atReset, hoursLeft > 0 {
                 h.weekRate = (atReset - w.pct) / hoursLeft
             }
-            // Hourly climb from the logs, scaled to end at the week's actual %. A week Anthropic reset
-            // early climbs to the last % measured before the reset (from the logs alone if none was),
+            // Hourly climb from what the meter can price (this Mac's logs and, 1.5, the cloud sessions, as the
+            // cap is learned from both), scaled to end at the week's actual %. From this Mac's logs alone, a week
+            // spent mostly in project threads took its whole shape from the odd turn here. A week Anthropic reset
+            // early climbs to the last % measured before the reset (from the spend alone if none was),
             // drops to 0, and climbs again from there.
             let restart = w.restartedAt.flatMap { $0 > start && $0 < now ? $0 : nil }
             let from = restart ?? start
-            let logged = cost(from: from, to: now) / cap * 100
+            let logged = spend(from: from, to: now) / cap * 100
             let scale = logged > 0 ? w.pct / logged : 1
-            // Nothing logged here since then (all of it used elsewhere): a straight climb to the %, not
-            // a flat line that jumps at the end.
+            // Nothing spent that the meter can see since then (all of it used elsewhere): a straight climb to
+            // the %, not a flat line that jumps at the end.
             func climb(_ t: Date) -> Double {
-                guard logged <= 0 else { return cost(from: from, to: t) / cap * 100 * scale }
+                guard logged <= 0 else { return spend(from: from, to: t) / cap * 100 * scale }
                 let span = now.timeIntervalSince(from)
                 return span > 0 ? w.pct * max(0, t.timeIntervalSince(from)) / span : 0
             }
             var preScale = 1.0
             if let restart, let held = exactHistory(since: start).last(where: { $0.at < restart && $0.weekly != nil })?.weekly {
-                let loggedBefore = cost(from: start, to: held.at ?? restart) / cap * 100
+                let loggedBefore = spend(from: start, to: held.at ?? restart) / cap * 100
                 if loggedBefore > 0 { preScale = held.pct / loggedBefore }
             }
             var t = start
             while t < now {
                 if let restart, t >= restart, h.weekSeries.last.map({ $0.at < restart }) ?? true {
-                    h.weekSeries.append(PacePoint(at: restart, pct: cost(from: start, to: restart) / cap * 100 * preScale))
+                    h.weekSeries.append(PacePoint(at: restart, pct: spend(from: start, to: restart) / cap * 100 * preScale))
                     h.weekSeries.append(PacePoint(at: restart.addingTimeInterval(1), pct: 0)) // a chart needs distinct times
                 }
                 let before = restart.map { t < $0 } ?? false
-                h.weekSeries.append(PacePoint(at: t, pct: before ? cost(from: start, to: t) / cap * 100 * preScale
+                h.weekSeries.append(PacePoint(at: t, pct: before ? spend(from: start, to: t) / cap * 100 * preScale
                                                                : climb(t)))
                 t.addTimeInterval(3600)
             }
             if let restart, h.weekSeries.last.map({ $0.at < restart }) ?? true {
-                h.weekSeries.append(PacePoint(at: restart, pct: cost(from: start, to: restart) / cap * 100 * preScale))
+                h.weekSeries.append(PacePoint(at: restart, pct: spend(from: start, to: restart) / cap * 100 * preScale))
                 h.weekSeries.append(PacePoint(at: restart.addingTimeInterval(1), pct: 0))
             }
             h.weekSeries.append(PacePoint(at: now, pct: w.pct))
@@ -2299,10 +2486,12 @@ final class Meter: ObservableObject {
             if on { try SMAppService.mainApp.register() } else { try SMAppService.mainApp.unregister() }
             loginError = nil
         } catch {
-            loginError = error.localizedDescription
+            // Plain words first; macOS's own ("The operation couldn't be completed…") after, for looking up.
+            loginError = "Couldn't turn \(on ? "on" : "off") Open at login. Try again, or \(on ? "add" : "remove") Claude Meter "
+                + "in System Settings → General → Login Items. (macOS said: \(error.localizedDescription))"
         }
         if on, SMAppService.mainApp.status == .requiresApproval {
-            loginError = "Approve Claude Meter in System Settings → General → Login Items."
+            loginError = Self.loginApprovalNotice
             SMAppService.openSystemSettingsLoginItems()
         }
         launchAtLogin = SMAppService.mainApp.status == .enabled

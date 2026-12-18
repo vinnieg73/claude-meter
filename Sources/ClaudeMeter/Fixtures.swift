@@ -7,16 +7,20 @@ import Foundation
 enum Fixtures {
     static let popover = ["calm", "warn", "critical", "idle", "signedout", "empty", "loading", "trouble", "week", "long", "nofable", "samename",
                                  "ultra", "cloudtoday", "credits", "creditslow", "creditstyped", "creditsexpired", "creditsalert", "nocredits",
-                                 "signinsoon", "signinanyday", "signinwaiting", "signinfailed", "signindone", "cloudburn", "cloudgap"]
-    static let history = ["fits", "thismac", "cloudonly", "uncalibrated", "ultra", "signedout"]
+                                 "signinsoon", "signinanyday", "signinwaiting", "signinfailed", "signindone", "cloudburn", "cloudgap",
+                                 "notices", "setaside", "signedoutweek"]
+    static let history = ["fits", "thismac", "cloudonly", "uncalibrated", "ultra", "signedout", "young"]
 
-    /// `weekScope` is the Today / This week picker; `tab` the dropdown's tab; `notice` stands in for the
-    /// meter's own.
+    /// `weekScope` is the Today / This week picker; `tab` the dropdown's tab; `notice`, `hotkeyNotice` and
+    /// `loginError` stand in for the meter's own footer lines. Main-actor, as the dropdown's tab names are.
+    @MainActor
     struct Popover {
         var snapshot: Snapshot
         var weekScope = false
         var tab = DropdownTabs.usage
         var notice: String?
+        var hotkeyNotice: String?
+        var loginError: String?
     }
 
     static func popover(_ name: String) -> Popover? {
@@ -58,8 +62,57 @@ enum Fixtures {
         case "signindone": signIn(ultra, phase: .fine, ends: now.addingTimeInterval(27.4 * 86400), run: .done(at: now))
         case "cloudburn": cloudburn
         case "cloudgap": cloudgap
+        case "notices": notices
+        case "setaside": setaside
+        case "signedoutweek": signedoutweek
         default: nil
         }
+    }
+
+    /// 1.5: every other line the footer can say at once, in the meter's own words: an exact reading failing
+    /// (offline), Open at login waiting for an OK (red), notifications blocked, and the shortcut taken.
+    private static var notices: Popover {
+        var p = idle
+        p.snapshot.probeStatus = Meter.probeStatus(Probe.noAnswer, retryAt: now.addingTimeInterval(4 * 60), now: now)
+        p.notice = Meter.blockedNotice
+        p.hotkeyNotice = HotKey.takenNotice
+        p.loginError = Meter.loginApprovalNotice
+        return p
+    }
+
+    /// 1.5: launched with saved files that wouldn't read: state.json went back to its copy from this morning,
+    /// and cloud.json was set aside (both kept, not deleted). On Ultra, as Vinnie's meter is.
+    private static var setaside: Popover {
+        var p = ultra
+        p.notice = Meter.damagedNotice([StateStore.backupNotice(now.addingTimeInterval(-9 * 3600)), CloudSessions.damagedNotice])
+        return p
+    }
+
+    /// 1.5: signed out since yesterday on Ultra, the week last read two days ago, and next to nothing spent on
+    /// this Mac since. The weekly card shows no reading: with so little logged, 1.4 still called the two-day-old
+    /// 40% exact and showed it. The Fable card, read as long ago, shows none either, and the menu bar's % gets
+    /// the "~" of a number that isn't current. The header's ring still carries the old % (left as it was).
+    private static var signedoutweek: Popover {
+        var p = signedout
+        p.snapshot.noFiveHourLimit = true
+        p.snapshot.fiveHour = nil
+        p.snapshot.signIn.since = now.addingTimeInterval(-26 * 3600)
+        p.snapshot.cloudGap = now.addingTimeInterval(-26 * 3600)
+        var w = weekly(40, left: 3 * 86400, exact: true, landing: 62, projection: "7-day pace: ~62% at reset",
+                       budget: "Budget ~20%/day to the reset · 7-day average 7.3%/day")
+        w.asOf = now.addingTimeInterval(-2 * 86400)
+        w.blind = true
+        p.snapshot.weekly = w
+        p.snapshot.menuTitle = "~40% · 3d0h"
+        p.snapshot.menuPct = 40
+        p.snapshot.fable?.limit?.asOf = now.addingTimeInterval(-2 * 86400)
+        p.snapshot.fable?.limit?.blind = true
+        p.snapshot.todayCost = 0.12
+        p.snapshot.todayTokens = 240_000
+        p.snapshot.projects = [Row(id: "Claude Meter", cost: 0.12, tokens: 0)]
+        p.snapshot.models = [Row(id: "Haiku 5.5", cost: 0.12, tokens: 0)]
+        p.snapshot.daily = days([40, 0, 12, 66, 18, 0.4, 0.12])
+        return p
     }
 
     /// The sign-in notice a History fixture is drawn with, if any.
@@ -105,6 +158,7 @@ enum Fixtures {
         case "ultra": ultraHistory
         // 1.4: History while signed out, the red notice and its button on top (`historySignIn`).
         case "signedout": ultraHistory
+        case "young": young
         default: nil
         }
     }
@@ -403,6 +457,8 @@ enum Fixtures {
     /// and a day-old weekly estimate.
     private static var signedout: Popover {
         var s = base(.normal, title: "~0%", pct: 0)
+        // Nothing that needs the sign-in has spoken since it ended: no statusline, a Fable reading from before.
+        s.tapSeen = nil
         // 1.4: the red notice on top, with since when and the button (the footer's "Probe failed" line no longer
         // repeats a sign-out); Today says the cloud isn't read.
         s.signIn.phase = .out
@@ -417,6 +473,7 @@ enum Fixtures {
         w.blind = true
         s.weekly = w
         s.fable = FableView(limit: fable(3, left: 2.1 * 86400), weekCost: 0, weekPts: 0)
+        s.fable?.limit?.asOf = now.addingTimeInterval(-5 * 3600)
         s.todayCost = 3.1
         s.todayTokens = 6_200_000
         s.cacheHit = 0.91
@@ -438,11 +495,16 @@ enum Fixtures {
         return Popover(snapshot: s)
     }
 
+    /// Claude Code isn't on this Mac (or not where the meter looks), so no exact reading can be taken, and Sync was
+    /// pressed with no 5-hour window open. A sign-out isn't said here: it has its own notice on top (`signedout`).
     private static var trouble: Popover {
         var s = base(.normal, title: "$17.80 today", pct: 0) // no 5-hour card, so the day's spend
         s.calibrated = false
         s.tapSeen = nil
-        s.probeStatus = "Probe failed: Claude Code is signed out (run claude, then /login) · retry \(Fmt.when(Date().addingTimeInterval(30 * 60)))"
+        // As the meter says it (`Meter.probeStatus`), retried every 5 minutes as a failure only you can fix is; and
+        // the card that waits for a reading says none can come (`Probe.blocked`), not "with your next message".
+        s.probeStatus = Meter.probeStatus(Probe.notFound, retryAt: now.addingTimeInterval(5 * 60), now: now)
+        s.probeBlocked = Probe.blocked(Probe.notFound)
         var w = weekly(55, left: 2.4 * 86400, landing: 84, projection: "7-day pace: ~84% at reset",
                        budget: "Budget ~19%/day to the reset · this week's average 12%/day")
         w.accuracy = nil
@@ -454,8 +516,7 @@ enum Fixtures {
         s.projects = [Row(id: "Pocket Saloon", cost: 17.8, tokens: 0)]
         s.models = [Row(id: "Opus 5.5", cost: 17.8, tokens: 0)]
         s.daily = days([60, 75, 30, 0, 44, 52, 17.8])
-        return Popover(snapshot: s,
-                       notice: "No 5-hour window is open, and a probe would start one. It will sync once one opens, here or elsewhere.")
+        return Popover(snapshot: s, notice: Meter.noWindowNotice)
     }
 
     private static var week: Popover {
@@ -596,6 +657,36 @@ enum Fixtures {
         var h = fits
         h.value = value(left: 2.5 * 86400, perDay: [0, 0, 0, 22, 61, 8.4], elsewhere: nil, restartedAgo: 2 * 86400,
                         models: [("Sonnet 5.5", 61), ("Haiku 5.5", 30.4)])
+        // The climb drops to 0 at the early reset and climbs again, as `Meter.history` draws it.
+        let restart = now.addingTimeInterval(-2 * 86400)
+        h.weekSeries = climb(from: h.weekStart!, to: 18, until: restart)
+            + [PacePoint(at: restart.addingTimeInterval(1), pct: 0)]
+            + climb(from: restart.addingTimeInterval(3600), to: 35).dropFirst()
+        return h
+    }
+
+    /// A week six hours old (a reset at a time of day, so eight dates), with two windows capped (one exact at
+    /// 100%, as a reading says it, one estimated past it) and one at 92%: the early-week look and the red bars.
+    private static var young: History {
+        var h = fits
+        let peaks: [Double] = [31, 100, 22, 92, 108]
+        h.windows = peaks.enumerated().map { i, peak in
+            let start = now.addingTimeInterval(-Double(peaks.count - i) * 30 * 3600)
+            return HistoryWindow(start: start, end: start.addingTimeInterval(5 * 3600), peak: peak, exact: i < 3, open: false)
+        }
+        h.weekStart = now.addingTimeInterval(-6 * 3600)
+        h.weekEnd = h.weekStart!.addingTimeInterval(7 * 86400)
+        h.weekSeries = climb(from: h.weekStart!, to: 5)
+        h.weekNow = 5
+        h.weekAtReset = 25
+        h.weekRateIsAverage = true
+        h.value = value(left: 7 * 86400 - 6 * 3600, perDay: [45.64], cloudPerDay: [30.67], elsewhere: nil,
+                        models: [("Fable 5.2", 42.11), ("Opus 5.5", 19.02), ("Sonnet 5.5", 15.03), ("Haiku 5.5", 0.15)])
+        h.plans = plans(current: .max5x, [
+            (.pro, 3, 540, nil, now.addingTimeInterval(4 * 86400), false),
+            (.max5x, 2, 108, 25, nil, false),
+            (.max20x, 0, nil, 13, nil, false),
+        ])
         return h
     }
 

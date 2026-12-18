@@ -11,7 +11,8 @@ BIN="$(swift build --show-bin-path)/ClaudeMeter"
 
 for f in live calm ultra cloudtoday warn critical idle signedout empty loading trouble week long nofable samename \
          credits creditslow creditstyped creditsexpired creditsalert nocredits \
-         signinsoon signinanyday signinwaiting signinfailed signindone cloudburn cloudgap; do
+         signinsoon signinanyday signinwaiting signinfailed signindone cloudburn cloudgap notices setaside \
+         signedoutweek; do
   for look in light dark; do
     args=(--render "$OUT/popover-$f-$look.png")
     [[ $f == live ]] || args+=(--fixture "$f")
@@ -19,7 +20,7 @@ for f in live calm ultra cloudtoday warn critical idle signedout empty loading t
     "$BIN" "${args[@]}" >/dev/null || { echo "render failed: ${args[*]}"; exit 1; }
   done
 done
-for f in live fits thismac cloudonly uncalibrated ultra signedout; do
+for f in live fits thismac cloudonly uncalibrated ultra signedout young; do
   for look in light dark; do
     args=(--render "$OUT/history-$f-$look.png" --history)
     [[ $f == live ]] || args+=(--fixture "$f")

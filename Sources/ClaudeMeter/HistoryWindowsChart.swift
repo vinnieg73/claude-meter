@@ -25,19 +25,20 @@ struct HistoryWindowsChart: View {
         let capped = recent.filter { $0.peak >= 100 }.count
         let peak = recent.map(\.peak).max() ?? 0
         VStack(alignment: .leading, spacing: 6) {
-            HStack(alignment: .firstTextBaseline, spacing: 8) {
-                ModuleTitle(symbol: "clock", title: "5-hour windows · last 7 days")
-                Spacer(minLength: 8)
-                HStack(spacing: 6) {
-                    Chip(text: recent.count == 1 ? "1 window" : "\(recent.count) windows")
-                    Chip(text: "capped \(capped)×")
-                    Chip(text: "busiest \(HistoryView.peak(peak))")
-                }
-                .accessibilityElement(children: .combine)
-            }
+            // In the words and style of the other modules' summaries (were three chips). Nothing to sum up
+            // before calibration: no window has been measured, so "none capped" would be a claim.
+            HistoryHeader(symbol: "clock", title: "5-hour windows · last 7 days",
+                          detail: h.calibrated ? Self.summary(count: recent.count, capped: capped, peak: peak) : nil)
             chart(recent, from: from, to: to)
             legend
         }
+    }
+
+    /// "12 windows · none capped · busiest 58%".
+    static func summary(count: Int, capped: Int, peak: Double) -> String {
+        [count == 1 ? "1 window" : "\(count) windows",
+         capped == 0 ? "none capped" : "\(capped) capped",
+         "busiest \(HistoryView.peak(peak))"].joined(separator: " · ")
     }
 
     private func chart(_ windows: [HistoryWindow], from: Date, to: Date) -> some View {
@@ -55,7 +56,7 @@ struct HistoryWindowsChart: View {
                 .foregroundStyle(Color.secondary.opacity(0.55))
                 .lineStyle(StrokeStyle(lineWidth: 1, dash: [3, 3]))
                 .annotation(position: .top, alignment: labelAtEnd ? .trailing : .leading, spacing: 1) {
-                    Text("cap").font(.system(size: 9, weight: .medium)).foregroundStyle(Color.secondary)
+                    Text("cap").font(Theme.chip).foregroundStyle(Color.secondary)
                         .accessibilityHidden(true)
                 }
                 .accessibilityLabel("Cap")
@@ -70,7 +71,7 @@ struct HistoryWindowsChart: View {
             AxisMarks(values: .stride(by: .day)) { _ in
                 AxisGridLine(stroke: StrokeStyle(lineWidth: 0.5)).foregroundStyle(Theme.track)
                 AxisValueLabel(format: .dateTime.weekday(.abbreviated))
-                    .font(.system(size: 10)).foregroundStyle(Color.secondary)
+                    .font(Theme.meta).foregroundStyle(Color.secondary)
             }
         }
         .chartYAxis {
@@ -79,7 +80,7 @@ struct HistoryWindowsChart: View {
                     AxisGridLine(stroke: StrokeStyle(lineWidth: 0.5)).foregroundStyle(Theme.track)
                 }
                 AxisValueLabel { Text("\(value.as(Int.self) ?? 0)%") }
-                    .font(.system(size: 10).monospacedDigit()).foregroundStyle(Color.secondary)
+                    .font(Theme.meta.monospacedDigit()).foregroundStyle(Color.secondary)
             }
         }
         .overlay {
@@ -96,7 +97,9 @@ struct HistoryWindowsChart: View {
     /// reading backs it; faded, with a solid top edge, when it's estimated from the logs.
     @ChartContentBuilder
     private func bar(_ w: HistoryWindow) -> some ChartContent {
-        let top = min(w.peak, Self.barMax)
+        // Every capped window stands past the cap line, so "over the line" always means capped, colour or
+        // not: an exact reading of a capped window says 100% and would otherwise stop on the line like a 98%.
+        let top = w.peak >= 100 ? Self.barMax : min(w.peak, Self.barMax)
         let inset = min(Self.inset, w.end.timeIntervalSince(w.start) / 4) // a window cut short stays a bar
         RectangleMark(xStart: .value("Opened", w.start.addingTimeInterval(inset)),
                       xEnd: .value("Reset", w.end.addingTimeInterval(-inset)),
@@ -105,7 +108,7 @@ struct HistoryWindowsChart: View {
             .foregroundStyle(WindowBarFill(color: Theme.color(level(w.peak)), exact: w.exact, dark: scheme == .dark)
                 .gradient(heightInPoints: top + Self.sink))
             .accessibilityLabel("Window opened \(Fmt.when(w.start))")
-            .accessibilityValue("peak \(HistoryView.peak(w.peak)), \(w.exact ? "exact reading" : "estimated from the logs")")
+            .accessibilityValue("peak \(HistoryView.peak(w.peak)), \(w.peak >= 100 ? "capped, " : "")\(w.exact ? "exact reading" : "estimated from the logs")")
     }
 
     /// Red is a window that hit the cap, as the line and the "capped" count say; a darker gray is one that got hot (70% or more).
